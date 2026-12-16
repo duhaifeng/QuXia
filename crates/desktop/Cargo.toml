@@ -14,3 +14,7 @@ eframe = { version = "0.33.3", default-features = false, features = ["default_fo
 egui-phosphor = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.17.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# eframe 关掉了 winit 默认特性，Wayland 会落到 sctk fallback 标题栏：按钮不是系统样式，双击也不能最大化。
+winit = "0.30.13"

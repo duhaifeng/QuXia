@@ -396,7 +396,8 @@ impl Library {
     fn local_lyrics(&self, track: &Track) -> Result<Option<LyricsPayload>> {
         for path in sidecar_candidates(Path::new(&track.path)) {
             if path.is_file() {
-                let text = fs::read_to_string(&path)?;
+                let bytes = fs::read(&path)?;
+                let text = crate::encoding::decode_text_bytes(&bytes);
                 return Ok(Some(payload_from_text("sidecar", &text)));
             }
         }

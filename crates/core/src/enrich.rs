@@ -1,5 +1,7 @@
 use crate::error::{Error, Result};
 use serde::Deserialize;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
@@ -75,7 +77,7 @@ pub fn normalize(value: &str) -> String {
 pub fn lookup(local: &TrackFacts, need_lyrics: bool, need_meta: bool) -> Result<Enrichment> {
     let mut enrichment = Enrichment::default();
     if need_lyrics {
-        if let Some(found) = lookup_lrclib(local)? {
+        if let Some(found) = found_or_skip("lrclib", lookup_lrclib(local)) {
             enrichment.lyrics = found.lyrics;
             enrichment.source = "lrclib".into();
             if enrichment.album.is_none() {
@@ -84,7 +86,7 @@ pub fn lookup(local: &TrackFacts, need_lyrics: bool, need_meta: bool) -> Result<
         }
     }
     if need_meta {
-        if let Some(found) = lookup_musicbrainz(local)? {
+        if let Some(found) = found_or_skip("musicbrainz", lookup_musicbrainz(local)) {
             if enrichment.title.is_none() && local.title.trim().is_empty() {
                 enrichment.title = Some(found.title);
             }
@@ -108,14 +110,15 @@ pub fn lookup(local: &TrackFacts, need_lyrics: bool, need_meta: bool) -> Result<
             || local.album.as_deref().unwrap_or("").trim().is_empty()
             || enrichment.cover.is_none());
     if still_need_lyrics || still_need_meta {
-        if let Some(found) = lookup_kugou(local)? {
+        if let Some(found) = found_or_skip("kugou", lookup_kugou(local)) {
             if still_need_lyrics {
                 enrichment.lyrics = found.lyrics;
             }
             if local.artist.trim().is_empty() && enrichment.artist.is_none() {
                 enrichment.artist = Some(found.artist);
             }
-            if local.album.as_deref().unwrap_or("").trim().is_empty() && enrichment.album.is_none() {
+            if local.album.as_deref().unwrap_or("").trim().is_empty() && enrichment.album.is_none()
+            {
                 enrichment.album = found.album;
             }
             if enrichment.cover.is_none() {
@@ -131,12 +134,42 @@ pub fn lookup(local: &TrackFacts, need_lyrics: bool, need_meta: bool) -> Result<
     Ok(enrichment)
 }
 
+// 单个来源超时或断网时继续问下一个来源，避免播放时弹出原始请求错误。
+fn found_or_skip(source: &str, result: Result<Option<MatchCandidate>>) -> Option<MatchCandidate> {
+    match result {
+        Ok(found) => found,
+        Err(err) => {
+            eprintln!("[enrich] {source} 查询失败：{err}");
+            None
+        }
+    }
+}
+
 fn client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
+        .dns_resolver(Arc::new(Ipv4First))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(12))
         .build()
         .map_err(Into::into)
+}
+
+// 本机 IPv6 访问部分站点会卡住，解析时先试 IPv4，IPv6 留作后备。
+struct Ipv4First;
+
+impl reqwest::dns::Resolve for Ipv4First {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let mut addrs: Vec<SocketAddr> = (host.as_str(), 0)
+                .to_socket_addrs()
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            addrs.sort_by_key(SocketAddr::is_ipv6);
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
 }
 
 fn lookup_lrclib(local: &TrackFacts) -> Result<Option<MatchCandidate>> {
@@ -187,7 +220,10 @@ fn lookup_musicbrainz(local: &TrackFacts) -> Result<Option<MatchCandidate>> {
     let client = client()?;
     let mut query = format!("recording:\"{}\"", local.title.replace('"', ""));
     if !local.artist.trim().is_empty() {
-        query.push_str(&format!(" AND artist:\"{}\"", local.artist.replace('"', "")));
+        query.push_str(&format!(
+            " AND artist:\"{}\"",
+            local.artist.replace('"', "")
+        ));
     }
     let response = client
         .get("https://musicbrainz.org/ws/2/recording")
@@ -219,7 +255,8 @@ fn lookup_musicbrainz(local: &TrackFacts) -> Result<Option<MatchCandidate>> {
             artist,
             album,
             duration_ms: recording.length,
-            cover_url: release_id.map(|id| format!("https://coverartarchive.org/release/{id}/front-500")),
+            cover_url: release_id
+                .map(|id| format!("https://coverartarchive.org/release/{id}/front-500")),
             lyrics: None,
         };
         if accept_match(local, &candidate) {
@@ -251,13 +288,7 @@ fn lookup_kugou(local: &TrackFacts) -> Result<Option<MatchCandidate>> {
         let title = item.song_name.or(item.songname).unwrap_or_default();
         let artist = item.singer_name.or(item.singername).unwrap_or_default();
         let album = item.album_name.or(item.album_name_alt);
-        let duration_ms = item.duration.map(|d| {
-            if d > 10_000 {
-                d
-            } else {
-                d * 1000
-            }
-        });
+        let duration_ms = item.duration.map(|d| if d > 10_000 { d } else { d * 1000 });
         let hash = item.file_hash.or(item.hash).unwrap_or_default();
         let cover_url = item.image.map(|url| url.replace("{size}", "400"));
         let mut candidate = MatchCandidate {
@@ -271,7 +302,9 @@ fn lookup_kugou(local: &TrackFacts) -> Result<Option<MatchCandidate>> {
         if !accept_match(local, &candidate) {
             continue;
         }
-        candidate.lyrics = fetch_kugou_lyrics(&client, &candidate, &hash).ok().flatten();
+        candidate.lyrics = fetch_kugou_lyrics(&client, &candidate, &hash)
+            .ok()
+            .flatten();
         return Ok(Some(candidate));
     }
     Ok(None)
@@ -429,4 +462,30 @@ struct KugouLyricCandidate {
 #[derive(Debug, Deserialize)]
 struct KugouLyricDownload {
     content: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_timeout_does_not_abort_enrichment() {
+        assert!(found_or_skip("lrclib", Err(Error::msg("error sending request"))).is_none());
+        assert!(found_or_skip("lrclib", Ok(None)).is_none());
+        let found = MatchCandidate {
+            title: "盛夏的果实".into(),
+            artist: "莫文蔚".into(),
+            album: None,
+            duration_ms: Some(240_000),
+            cover_url: None,
+            lyrics: Some("歌词".into()),
+        };
+        assert_eq!(
+            found_or_skip("kugou", Ok(Some(found.clone())))
+                .unwrap()
+                .lyrics
+                .as_deref(),
+            Some("歌词")
+        );
+    }
 }

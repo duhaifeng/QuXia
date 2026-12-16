@@ -160,7 +160,14 @@ fn handle(
                     if !request.valid(&session) {
                         return Ok(false);
                     }
-                    let found = found?;
+                    let found = match found {
+                        Ok(found) => found,
+                        Err(err) if request.automatic.is_some() => {
+                            eprintln!("[enrich] 自动补全失败：{err}");
+                            return Ok(false);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let track = checked(lib, &request.track)?;
                     let (need_lyrics, _) = Library::enrich_needs(&track);
                     if !(need_lyrics && found.lyrics.is_some()

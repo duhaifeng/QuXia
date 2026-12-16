@@ -46,8 +46,18 @@ pub fn is_audio_file(path: &str) -> bool {
     matches!(
         audio_extension(path).as_deref(),
         Some(
-            "flac" | "mp3" | "m4a" | "aac" | "alac" | "wav" | "aiff" | "aif" | "ogg" | "opus"
-                | "ape" | "wv"
+            "flac"
+                | "mp3"
+                | "m4a"
+                | "aac"
+                | "alac"
+                | "wav"
+                | "aiff"
+                | "aif"
+                | "ogg"
+                | "opus"
+                | "ape"
+                | "wv"
         )
     )
 }

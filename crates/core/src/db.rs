@@ -530,6 +530,12 @@ impl Database {
                 "auto_enrich" => settings.auto_enrich = row.1 == "1",
                 "lyrics_visible" => settings.lyrics_visible = row.1 == "1",
                 "volume" => settings.volume = row.1.parse().unwrap_or(0.85),
+                "sidebar_width" => {
+                    settings.sidebar_width = row.1.parse().unwrap_or(settings.sidebar_width)
+                }
+                "lyrics_width" => {
+                    settings.lyrics_width = row.1.parse().unwrap_or(settings.lyrics_width)
+                }
                 _ => {}
             }
         }
@@ -547,6 +553,8 @@ impl Database {
                 if settings.lyrics_visible { "1" } else { "0" }.to_string(),
             ),
             ("volume", settings.volume.to_string()),
+            ("sidebar_width", settings.sidebar_width.to_string()),
+            ("lyrics_width", settings.lyrics_width.to_string()),
         ];
         for (key, value) in pairs {
             self.conn.execute(

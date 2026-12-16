@@ -90,9 +90,14 @@ impl PlayerApp {
         if total > 0 {
             if action.dragged() {
                 self.seek = Some(value);
+                self.seek_pending = false;
+                self.seek_deadline = None;
             }
             if action.drag_stopped() || action.clicked() {
-                self.seek = None;
+                self.seek = Some(value);
+                self.seek_pending = true;
+                self.seek_deadline =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                 self.send(Cmd::Seek(ms));
             }
         }

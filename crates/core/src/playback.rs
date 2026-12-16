@@ -288,11 +288,13 @@ impl AudioState {
 
 fn open_track(track: &Track, offset_ms: u64) -> Result<Box<dyn Source<Item = i16> + Send>> {
     let file = File::open(&track.path)?;
-    let decoder =
+    let mut decoder =
         Decoder::new(BufReader::new(file)).map_err(|e| Error::msg(format!("无法解码：{e}")))?;
     let start = track.start_ms + offset_ms;
+    // skip_duration 会从头解码并丢弃样本，长 MP3 跳到后半段会卡住数秒。
+    let seeked = start == 0 || decoder.try_seek(Duration::from_millis(start)).is_ok();
     let mut source: Box<dyn Source<Item = i16> + Send> = Box::new(decoder.convert_samples());
-    if start > 0 {
+    if start > 0 && !seeked {
         source = Box::new(source.skip_duration(Duration::from_millis(start)));
     }
     if let Some(end_ms) = track.end_ms {
@@ -363,5 +365,105 @@ mod tests {
         assert_eq!(snapshot.volume, 0.25);
         assert_eq!(snapshot.track_id, None);
         assert!(!snapshot.playing);
+    }
+
+    fn write_long_wav(path: &std::path::Path, seconds: u32) {
+        let sample_rate = 44_100u32;
+        let samples = sample_rate * seconds;
+        let data_size = samples * 2;
+        let mut bytes = Vec::with_capacity(44 + data_size as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_size).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_le_bytes());
+        bytes.resize(44 + data_size as usize, 0);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn long_track(path: &std::path::Path, seconds: u32) -> Track {
+        Track {
+            id: 1,
+            root_id: 1,
+            path: path.to_string_lossy().into_owned(),
+            file_version: None,
+            cue_path: None,
+            cue_index: None,
+            start_ms: 0,
+            end_ms: None,
+            title: "long".into(),
+            artist: String::new(),
+            album: String::new(),
+            album_artist: String::new(),
+            track_number: None,
+            disc_number: None,
+            duration_ms: u64::from(seconds) * 1000,
+            year: None,
+            genre: String::new(),
+            has_cover: false,
+            has_lyrics: false,
+            file_name: "long.wav".into(),
+            folder: path.parent().unwrap().to_string_lossy().into_owned(),
+        }
+    }
+
+    #[test]
+    fn seeking_a_long_track_lands_quickly_on_the_requested_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        write_long_wav(&path, 30);
+        let mut state = AudioState::new(|| Ok(Sink::new_idle().0));
+        state.handle(Command::Play {
+            tracks: vec![long_track(&path, 30)],
+            index: 0,
+        });
+        let started = std::time::Instant::now();
+        state.handle(Command::Seek(20_000));
+        let elapsed = started.elapsed();
+        let snapshot = state.snapshot();
+        assert!(
+            snapshot.position_ms.abs_diff(20_000) < 250,
+            "跳转后位置是 {}ms，不是 20000ms",
+            snapshot.position_ms
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "跳转到 20 秒用了 {elapsed:?}，进度拖动会卡住"
+        );
+    }
+
+    #[test]
+    fn seeking_a_long_mp3_lands_quickly_on_the_requested_position() {
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/seek-30s.mp3"
+        ));
+        let mut track = long_track(path, 30);
+        track.file_name = "seek-30s.mp3".into();
+        let mut state = AudioState::new(|| Ok(Sink::new_idle().0));
+        state.handle(Command::Play {
+            tracks: vec![track],
+            index: 0,
+        });
+        let started = std::time::Instant::now();
+        state.handle(Command::Seek(20_000));
+        let elapsed = started.elapsed();
+        let snapshot = state.snapshot();
+        assert!(
+            snapshot.position_ms.abs_diff(20_000) < 400,
+            "MP3 跳转后位置是 {}ms，不是 20000ms",
+            snapshot.position_ms
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "MP3 跳转到 20 秒用了 {elapsed:?}，进度拖动会卡住"
+        );
     }
 }

@@ -18,17 +18,19 @@ impl PlayerApp {
     pub fn layout(&mut self, ui: &mut Ui) {
         let bounds = ui.max_rect();
         let (w, h) = (bounds.width(), bounds.height() - 88.);
-        let side = if w < 1000. { 184. } else { 208. };
-        let lyrics = if self.settings.lyrics_visible && w >= 1000. {
-            (w * 0.238).clamp(250., 340.)
-        } else {
-            0.
-        };
+        let lyrics_on = self.settings.lyrics_visible && w >= 1000.;
+        let (side, lyrics) = fit_panes(
+            w,
+            lyrics_on,
+            self.settings.sidebar_width,
+            self.settings.lyrics_width,
+        );
         self.sidebar(&mut sub(ui, rect(0., 0., side, h), "sidebar"));
         self.table(&mut sub(ui, rect(side, 0., w - side - lyrics, h), "songs"));
         if lyrics > 0. {
             self.details(&mut sub(ui, rect(w - lyrics, 0., lyrics, h), "details"));
         }
+        self.resize_panes(ui, w, h, side, lyrics);
         self.transport(&mut sub(ui, rect(0., h, w, 88.), "transport"));
         if self.dialog.is_none() && !ui.ctx().wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(Key::Space)) {
@@ -264,6 +266,38 @@ impl PlayerApp {
         );
         if toggle.clicked() && !self.readonly {
             self.settings.auto_enrich = !on;
+            self.send(Cmd::Settings(self.settings.clone()));
+        }
+    }
+
+    fn resize_panes(&mut self, ui: &mut Ui, w: f32, h: f32, side: f32, lyrics: f32) {
+        let mut dragged = false;
+        let mut released = false;
+        if let Some((delta, done)) = splitter(ui, side, h, "split-left") {
+            self.settings.sidebar_width = side + delta;
+            dragged = true;
+            released |= done;
+        }
+        if lyrics > 0. {
+            if let Some((delta, done)) = splitter(ui, w - lyrics, h, "split-right") {
+                self.settings.lyrics_width = lyrics - delta;
+                dragged = true;
+                released |= done;
+            }
+        }
+        if dragged {
+            let (side, lyrics) = fit_panes(
+                w,
+                lyrics > 0.,
+                self.settings.sidebar_width,
+                self.settings.lyrics_width,
+            );
+            self.settings.sidebar_width = side;
+            if lyrics > 0. {
+                self.settings.lyrics_width = lyrics;
+            }
+        }
+        if released {
             self.send(Cmd::Settings(self.settings.clone()));
         }
     }
@@ -540,6 +574,45 @@ impl PlayerApp {
                     .context_menu(|ui| self.song_menu(ui, id));
             }
         });
+    }
+}
+
+const SIDE_MIN: f32 = 168.;
+const SIDE_MAX: f32 = 420.;
+const LYRICS_MIN: f32 = 220.;
+const LYRICS_MAX: f32 = 480.;
+const CENTER_MIN: f32 = 360.;
+
+// 窄窗口先收起歌词，再压缩侧栏，保证中间列表仍可操作。
+fn fit_panes(w: f32, lyrics_on: bool, side: f32, lyrics: f32) -> (f32, f32) {
+    let mut side = side.clamp(SIDE_MIN, SIDE_MAX);
+    let mut lyrics = if lyrics_on {
+        lyrics.clamp(LYRICS_MIN, LYRICS_MAX)
+    } else {
+        0.
+    };
+    if lyrics > 0. && w - side - lyrics < CENTER_MIN {
+        lyrics = (w - side - CENTER_MIN).max(0.);
+        if lyrics < LYRICS_MIN {
+            lyrics = 0.;
+        }
+    }
+    let max_side = (w - CENTER_MIN - lyrics).clamp(SIDE_MIN, SIDE_MAX);
+    side = side.min(max_side);
+    (side, lyrics)
+}
+
+fn splitter(ui: &mut Ui, x: f32, h: f32, id: &str) -> Option<(f32, bool)> {
+    let hit = rect(x - 4., 0., 8., h);
+    let res = ui.interact(hit, ui.id().with(id), Sense::drag());
+    if res.hovered() || res.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        ui.painter().vline(x, 0.0..=h, Stroke::new(2_f32, MINT));
+    }
+    if res.dragged() || res.drag_stopped() {
+        Some((res.drag_delta().x, res.drag_stopped()))
+    } else {
+        None
     }
 }
 

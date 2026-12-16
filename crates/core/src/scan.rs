@@ -55,10 +55,8 @@ pub fn scan_root(root: &Path) -> Result<Vec<ScannedTrack>> {
 
     for cue_path in cue_files {
         let bytes = fs::read(&cue_path)?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        let Ok(sheet) = parse_cue(text) else {
+        let text = crate::encoding::decode_text_bytes(&bytes);
+        let Ok(sheet) = parse_cue(&text) else {
             continue;
         };
         let audio_path = cue_path.parent().unwrap_or(root).join(&sheet.file_name);
@@ -136,7 +134,7 @@ pub fn scan_file(path: &Path) -> Result<ScannedTrack> {
     let title = tags
         .title
         .clone()
-        .filter(|v| !v.trim().is_empty())
+        .filter(|v| crate::encoding::usable_tag_text(v))
         .or(guess.title)
         .unwrap_or_else(|| file_name.to_string());
     let artist = tags

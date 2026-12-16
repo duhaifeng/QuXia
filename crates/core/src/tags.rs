@@ -50,6 +50,22 @@ pub fn read_tags(path: &Path) -> Result<ReadTags> {
             .map(|v| v.to_string())
             .filter(|v| !v.trim().is_empty());
         out.cover = tag.pictures().first().map(|pic| pic.data().to_vec());
+        let mut fields = [
+            out.title.take(),
+            out.artist.take(),
+            out.album.take(),
+            out.album_artist.take(),
+            out.genre.take(),
+            out.lyrics.take(),
+        ];
+        crate::encoding::repair_tag_texts(&mut fields);
+        let [title, artist, album, album_artist, genre, lyrics] = fields;
+        out.title = title;
+        out.artist = artist;
+        out.album = album;
+        out.album_artist = album_artist;
+        out.genre = genre;
+        out.lyrics = lyrics.filter(|v| !v.trim().is_empty());
     }
     Ok(out)
 }
@@ -126,7 +142,13 @@ pub fn write_lyrics_tag(path: &Path, lyrics: &str) -> Result<()> {
 }
 
 pub fn folder_cover(dir: &Path) -> Option<Vec<u8>> {
-    for name in ["cover.jpg", "cover.jpeg", "cover.png", "Cover.jpg", "Cover.png"] {
+    for name in [
+        "cover.jpg",
+        "cover.jpeg",
+        "cover.png",
+        "Cover.jpg",
+        "Cover.png",
+    ] {
         let path = dir.join(name);
         if path.is_file() {
             if let Ok(bytes) = fs::read(path) {

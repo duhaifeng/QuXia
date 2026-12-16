@@ -119,10 +119,7 @@ fn parse_file_name(rest: &str) -> Result<String> {
             .map(|(name, _)| name.to_string())
             .ok_or_else(|| Error::msg("CUE FILE 行引号不完整"))?
     } else {
-        rest.split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_string()
+        rest.split_whitespace().next().unwrap_or("").to_string()
     };
     if value.is_empty() {
         Err(Error::msg("CUE FILE 行为空"))

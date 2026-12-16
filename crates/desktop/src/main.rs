@@ -58,6 +58,8 @@ struct PlayerApp {
     notice: Option<(String, bool, Instant)>,
     volume_before_mute: f32,
     seek: Option<f32>,
+    seek_pending: bool,
+    seek_deadline: Option<Instant>,
 }
 
 impl PlayerApp {
@@ -88,6 +90,8 @@ impl PlayerApp {
             notice: None,
             volume_before_mute: 0.85,
             seek: None,
+            seek_pending: false,
+            seek_deadline: None,
         }
     }
 
@@ -121,8 +125,24 @@ impl PlayerApp {
                         self.line = None;
                         self.follow = true;
                         self.seek = None;
+                        self.seek_pending = false;
+                        self.seek_deadline = None;
                     }
                     self.player = player;
+                    if self.seek_pending {
+                        let target = self.seek.map_or(0, |fraction| {
+                            (fraction * self.player.duration_ms as f32) as u64
+                        });
+                        let landed = self.player.position_ms.abs_diff(target) <= 1000;
+                        let expired = self
+                            .seek_deadline
+                            .is_some_and(|deadline| Instant::now() >= deadline);
+                        if landed || expired {
+                            self.seek = None;
+                            self.seek_pending = false;
+                            self.seek_deadline = None;
+                        }
+                    }
                 }
                 Event::Media(id, image, lyrics) => {
                     if Some(id) != self.player.track_id {
@@ -166,6 +186,17 @@ impl PlayerApp {
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        if self.seek_pending
+            && self
+                .seek_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.seek = None;
+            self.seek_pending = false;
+            self.seek_deadline = None;
+        } else if let Some(deadline) = self.seek_deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::BG))
             .show(ctx, |ui| {
@@ -307,6 +338,188 @@ mod tests {
         view.search = "blUE".into();
         view.filter();
         assert_eq!(view.rows.len(), 3);
+    }
+
+    #[test]
+    fn dragging_splitters_resizes_side_panes_and_saves_on_release() {
+        use egui::{pos2, vec2, Context, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        let ctx = Context::default();
+        let (tx, commands) = std::sync::mpsc::channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, true);
+        app.view.replace(Catalog {
+            tracks: vec![song(1, "sample")],
+            ..Default::default()
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.));
+        let paint = |app: &mut PlayerApp, input: RawInput| {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+            });
+        };
+        paint(
+            &mut app,
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+        let start = pos2(208., 240.);
+        for (frame, pos, pressed) in [
+            (1, start, None),
+            (2, start, Some(true)),
+            (3, pos2(248., 240.), Some(true)),
+            (4, pos2(248., 240.), Some(false)),
+        ] {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.05),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                });
+            }
+            paint(&mut app, input);
+        }
+        assert!(
+            app.settings.sidebar_width > 230.,
+            "侧栏宽度没有跟着拖动变化：{}",
+            app.settings.sidebar_width
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(s)) if (s.sidebar_width - app.settings.sidebar_width).abs() < 0.1
+        ));
+
+        let start = pos2(1180. - app.settings.lyrics_width, 240.);
+        for (frame, pos, pressed) in [
+            (5, start, None),
+            (6, start, Some(true)),
+            (7, pos2(start.x - 40., 240.), Some(true)),
+            (8, pos2(start.x - 40., 240.), Some(false)),
+        ] {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.05),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                });
+            }
+            paint(&mut app, input);
+        }
+        assert!(
+            app.settings.lyrics_width > 310.,
+            "歌词栏宽度没有跟着拖动变化：{}",
+            app.settings.lyrics_width
+        );
+    }
+
+    #[test]
+    fn dragging_the_seek_bar_keeps_preview_and_plays_from_the_drop_point() {
+        use egui::{pos2, vec2, Context, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        let ctx = Context::default();
+        let (tx, commands) = std::sync::mpsc::channel();
+        let (events, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, true);
+        app.view.replace(Catalog {
+            tracks: vec![song(1, "sample")],
+            ..Default::default()
+        });
+        app.player.track_id = Some(1);
+        app.player.playing = true;
+        app.player.duration_ms = 120_000;
+        app.player.position_ms = 12_000;
+        app.playing_track = Some(song(1, "sample"));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.));
+        let paint = |app: &mut PlayerApp, input: RawInput| {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+            });
+        };
+        paint(
+            &mut app,
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+        let length = (1180. * 0.44_f32).min(620.);
+        let start = 1180. / 2. - length / 2.;
+        let bar_left = start + 48.;
+        let bar_width = length - 96.;
+        let y = 760. - 88. + 54. + 11.;
+        let at = |fraction: f32| pos2(bar_left + bar_width * fraction, y);
+        let step = |frame: i32, pos: egui::Pos2, pressed: Option<bool>| {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.05),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                });
+            }
+            input
+        };
+        paint(&mut app, step(1, at(0.1), None));
+        paint(&mut app, step(2, at(0.1), Some(true)));
+        paint(&mut app, step(3, at(0.35), None));
+        paint(&mut app, step(4, at(0.6), None));
+        app.player.position_ms = 12_400;
+        paint(&mut app, step(5, at(0.8), None));
+        let preview = app.seek.expect("拖动过程中进度条应停在指针位置");
+        assert!(
+            (preview - 0.8).abs() < 0.05,
+            "拖动预览被播放进度拽回去了：{preview}"
+        );
+        paint(&mut app, step(6, at(0.8), Some(false)));
+        match commands.try_recv() {
+            Ok(Cmd::Seek(ms)) => assert!(
+                ms.abs_diff(96_000) < 4_000,
+                "松手后跳到了 {ms}ms，不是拖到的位置"
+            ),
+            Ok(_) => panic!("松手后发出的不是跳转命令"),
+            Err(_) => panic!("松手后没有发出跳转"),
+        }
+        assert!(commands.try_recv().is_err());
+        let mut stale = app.player.clone();
+        stale.position_ms = 12_400;
+        events.send(Event::Player(stale)).unwrap();
+        app.receive(&ctx);
+        paint(&mut app, step(7, at(0.8), None));
+        let held = app.seek.expect("跳转完成前进度条应停在松手位置");
+        assert!(
+            (held - 0.8).abs() < 0.05,
+            "松手后进度条弹回了播放位置：{held}"
+        );
+        let mut landed = app.player.clone();
+        landed.position_ms = 96_000;
+        events.send(Event::Player(landed)).unwrap();
+        app.receive(&ctx);
+        paint(&mut app, step(8, at(0.8), None));
+        assert!(app.seek.is_none(), "跳转到位后预览没有交还给播放进度");
     }
 
     #[test]

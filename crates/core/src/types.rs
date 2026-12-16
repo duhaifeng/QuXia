@@ -119,6 +119,8 @@ pub struct Settings {
     pub auto_enrich: bool,
     pub lyrics_visible: bool,
     pub volume: f32,
+    pub sidebar_width: f32,
+    pub lyrics_width: f32,
 }
 
 impl Default for Settings {
@@ -127,6 +129,8 @@ impl Default for Settings {
             auto_enrich: true,
             lyrics_visible: true,
             volume: 0.85,
+            sidebar_width: 208.,
+            lyrics_width: 281.,
         }
     }
 }
