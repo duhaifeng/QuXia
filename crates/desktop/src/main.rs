@@ -211,6 +211,7 @@ mod tests {
             folder: "/music/a".into(),
             root_id: 1,
             path: format!("/music/a/{title}.wav"),
+            file_version: None,
             cue_path: None,
             cue_index: None,
             start_ms: 0,

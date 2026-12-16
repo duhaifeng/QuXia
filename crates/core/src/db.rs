@@ -1,7 +1,8 @@
 use crate::error::{Error, Result};
 use crate::scan::ScannedTrack;
 use crate::types::{
-    FolderNode, LibraryRoot, LyricsPayload, NamedCount, Playlist, Settings, Track, TrackQuery,
+    FileVersion, FolderNode, LibraryRoot, LyricsPayload, NamedCount, Playlist, Settings, Track,
+    TrackQuery,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
@@ -305,7 +306,13 @@ impl Database {
         let mut stmt = self.conn.prepare(&sql)?;
         let params: Vec<&dyn rusqlite::types::ToSql> = values.iter().map(|v| v.as_ref()).collect();
         let rows = stmt.query_map(params.as_slice(), map_track)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let mut tracks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        // 先释放 SQLite 读锁。播放队列无需为每首待播曲目访问文件系统。
+        drop(stmt);
+        for track in &mut tracks {
+            track.file_version = FileVersion::read(&track.path);
+        }
+        Ok(tracks)
     }
 
     const TRACK_BY_ID: &'static str =
@@ -314,10 +321,14 @@ impl Database {
                         has_lyrics, file_name, folder FROM tracks WHERE id = ?1";
 
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
-        self.conn
+        let mut track = self
+            .conn
             .query_row(Self::TRACK_BY_ID, params![id], map_track)
-            .optional()
-            .map_err(Into::into)
+            .optional()?;
+        if let Some(t) = &mut track {
+            t.file_version = FileVersion::read(&t.path);
+        }
+        Ok(track)
     }
 
     // 整条队列使用同一个索引快照，避免逐曲编译查询和重复获取读锁。
@@ -553,6 +564,7 @@ fn map_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         id: row.get(0)?,
         root_id: row.get(1)?,
         path: row.get(2)?,
+        file_version: None,
         cue_path: row.get(3)?,
         cue_index: row.get::<_, Option<i64>>(4)?.map(|v| v as u32),
         start_ms: row.get::<_, i64>(5)? as u64,

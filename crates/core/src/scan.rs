@@ -1,5 +1,5 @@
 use crate::cue::parse_cue;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::lyrics::sidecar_candidates;
 use crate::names::{guess_from_filename, is_audio_file, is_cue_file};
 use crate::tags::{folder_cover, read_tags};
@@ -30,9 +30,14 @@ pub struct ScannedTrack {
 }
 
 pub fn scan_root(root: &Path) -> Result<Vec<ScannedTrack>> {
+    if !fs::metadata(root)?.is_dir() {
+        return Err(Error::msg(format!("不是音乐文件夹：{}", root.display())));
+    }
     let mut audio_files = Vec::new();
     let mut cue_files = Vec::new();
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+    // 只有完整遍历才能判断哪些曲目被删除；局部失败时保留上次索引和关联。
+    for entry in WalkDir::new(root) {
+        let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -49,17 +54,15 @@ pub fn scan_root(root: &Path) -> Result<Vec<ScannedTrack>> {
     let mut tracks = Vec::new();
 
     for cue_path in cue_files {
-        let Ok(text) = fs::read_to_string(&cue_path) else {
+        let bytes = fs::read(&cue_path)?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let Ok(sheet) = parse_cue(&text) else {
+        let Ok(sheet) = parse_cue(text) else {
             continue;
         };
-        let audio_path = cue_path
-            .parent()
-            .unwrap_or(root)
-            .join(&sheet.file_name);
-        if !audio_path.is_file() {
+        let audio_path = cue_path.parent().unwrap_or(root).join(&sheet.file_name);
+        if !audio_path.try_exists()? || !fs::metadata(&audio_path)?.is_file() {
             continue;
         }
         consumed.insert(audio_path.clone());
@@ -157,8 +160,7 @@ pub fn scan_file(path: &Path) -> Result<ScannedTrack> {
         duration_ms: tags.duration_ms,
         year: tags.year,
         genre: tags.genre.unwrap_or_default(),
-        has_cover: tags.cover.is_some()
-            || path.parent().and_then(folder_cover).is_some(),
+        has_cover: tags.cover.is_some() || path.parent().and_then(folder_cover).is_some(),
         has_lyrics: sidecar_candidates(path).iter().any(|p| p.is_file()) || tags.lyrics.is_some(),
         embedded_lyrics: tags.lyrics,
     })

@@ -80,8 +80,8 @@ fn catalog(db: &Database) -> Result<Catalog> {
 
 fn checked(lib: &Library, expected: &Track) -> Result<Track> {
     lib.track(expected.id)?
-        .filter(|current| same_target(expected, current))
-        .ok_or_else(|| Error::msg("曲目已被移除或路径、分轨已变化，请刷新后重试"))
+        .filter(|current| expected.file_version.is_some() && same_target(expected, current))
+        .ok_or_else(|| Error::msg("文件、路径或分轨已变化，请重新扫描后重试"))
 }
 
 fn handle(
@@ -146,6 +146,14 @@ fn handle(
                         ids.push(track.id);
                     }
                     lib.delete_tracks(&ids, true)?;
+                    // 暂停时控制线程不会轮询；删除暂停曲目要主动清空播放条。
+                    if session.now.id.is_some_and(|id| ids.contains(&id)) {
+                        let snapshot = lib.player_snapshot()?;
+                        if snapshot.track_id.is_none() {
+                            session.now.select(None);
+                            events.send(Event::Player(snapshot));
+                        }
+                    }
                     return Ok(true);
                 }
                 Job::Found(request, found) => {
@@ -165,7 +173,7 @@ fn handle(
                         }
                         return Ok(false);
                     }
-                    let updated = lib.apply_enrichment(track, found, need_lyrics)?;
+                    let updated = lib.apply_enrichment(request.track, found, need_lyrics)?;
                     events.send(Event::Info(format!("已补全：{}", updated.title)));
                     updated.id
                 }

@@ -1,8 +1,34 @@
 use crate::error::{Error, Result};
 use crate::tags::{read_tags, write_tags};
-use crate::types::{TagEdit, Track};
+use crate::types::{FileVersion, TagEdit, Track};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+impl FileVersion {
+    pub(crate) fn read(path: &str) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            #[cfg(unix)]
+            node: (meta.dev(), meta.ino()),
+            created: meta.created().ok(),
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+
+    pub(crate) fn same_file(self, other: Self) -> bool {
+        #[cfg(unix)]
+        if self.node != other.node {
+            return false;
+        }
+        self.created == other.created
+    }
+}
 
 pub fn apply_tags(track: &Track, edit: &TagEdit) -> Result<()> {
     if track.cue_index.is_some() {
@@ -40,10 +66,7 @@ pub fn move_track(track: &Track, dest_dir: &Path) -> Result<PathBuf> {
         return Err(Error::msg("目标文件夹不存在"));
     }
     let src = PathBuf::from(&track.path);
-    let dest = dest_dir.join(
-        src.file_name()
-            .ok_or_else(|| Error::msg("文件名无效"))?,
-    );
+    let dest = dest_dir.join(src.file_name().ok_or_else(|| Error::msg("文件名无效"))?);
     if dest.exists() {
         return Err(Error::msg("目标位置已有同名文件"));
     }

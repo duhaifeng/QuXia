@@ -1,14 +1,17 @@
 use crate::error::{Error, Result};
 use crate::types::{PlayerSnapshot, Track};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{Decoder, OutputStream, Sink, Source};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufReader;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
-enum Command {
+pub(crate) enum Command {
     Play { tracks: Vec<Track>, index: usize },
+    Relocate(i64, String),
+    Remove(HashSet<i64>),
     Toggle,
     Pause,
     Resume,
@@ -74,7 +77,7 @@ impl Player {
             .map_err(|e| Error::msg(e.to_string()))
     }
 
-    fn send(&self, command: Command) -> Result<()> {
+    pub(crate) fn send(&self, command: Command) -> Result<()> {
         self.tx.send(command).map_err(|e| Error::msg(e.to_string()))
     }
 }
@@ -85,7 +88,7 @@ fn audio_thread(rx: Receiver<Command>) {
         drain_until_closed(rx);
         return;
     };
-    let mut state = AudioState::new(handle);
+    let mut state = AudioState::new(move || Sink::try_new(&handle));
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(command) => state.handle(command),
@@ -112,7 +115,7 @@ fn drain_until_closed(rx: Receiver<Command>) {
 }
 
 struct AudioState {
-    handle: OutputStreamHandle,
+    make_sink: Box<dyn Fn() -> std::result::Result<Sink, rodio::PlayError>>,
     sink: Option<Sink>,
     queue: Vec<Track>,
     index: Option<usize>,
@@ -121,9 +124,9 @@ struct AudioState {
 }
 
 impl AudioState {
-    fn new(handle: OutputStreamHandle) -> Self {
+    fn new(make_sink: impl Fn() -> std::result::Result<Sink, rodio::PlayError> + 'static) -> Self {
         Self {
-            handle,
+            make_sink: Box::new(make_sink),
             sink: None,
             queue: Vec::new(),
             index: None,
@@ -136,8 +139,36 @@ impl AudioState {
         match command {
             Command::Play { tracks, index } => {
                 self.queue = tracks;
-                self.index = Some(index.min(self.queue.len().saturating_sub(1)));
+                self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
+                self.sink = None;
                 self.start_current(0, false);
+            }
+            Command::Relocate(id, path) => {
+                for track in self.queue.iter_mut().filter(|t| t.id == id) {
+                    track.path.clone_from(&path);
+                }
+            }
+            Command::Remove(ids) => {
+                let current = self.index.map(|index| {
+                    let remaining = self.queue[..index]
+                        .iter()
+                        .filter(|t| !ids.contains(&t.id))
+                        .count();
+                    (remaining, ids.contains(&self.queue[index].id))
+                });
+                self.queue.retain(|t| !ids.contains(&t.id));
+                if let Some((index, removed)) = current {
+                    self.index = Some(index);
+                    if removed {
+                        let playing = self.sink.take().is_some_and(|sink| !sink.is_paused());
+                        if playing && index < self.queue.len() {
+                            self.start_current(0, false);
+                        } else {
+                            self.index = None;
+                            self.started_at_ms = 0;
+                        }
+                    }
+                }
             }
             Command::Toggle => {
                 if let Some(sink) = &self.sink {
@@ -175,6 +206,8 @@ impl AudioState {
                 }
             }
             Command::Snapshot(tx) => {
+                // 命令会重置 recv_timeout，不能等到下一次超时才处理曲末。
+                self.tick();
                 let _ = tx.send(self.snapshot());
             }
         }
@@ -214,7 +247,7 @@ impl AudioState {
         };
         self.sink = None;
         match open_track(&track, offset_ms) {
-            Ok(source) => match Sink::try_new(&self.handle) {
+            Ok(source) => match (self.make_sink)() {
                 Ok(sink) => {
                     sink.set_volume(self.volume);
                     // 新建的 sink 默认播放，在送入第一个采样之前恢复暂停状态。
@@ -242,11 +275,8 @@ impl AudioState {
             .unwrap_or(0);
         PlayerSnapshot {
             track_id: track.map(|t| t.id),
-            playing: self
-                .sink
-                .as_ref()
-                .map(|sink| !sink.is_paused() && !sink.empty())
-                .unwrap_or(false),
+            // 如果在 tick 之后才耗尽，保持轮询，下一帧由 tick 推进队列。
+            playing: self.sink.as_ref().is_some_and(|sink| !sink.is_paused()),
             position_ms: self.started_at_ms + elapsed,
             duration_ms: track.map(|t| t.duration_ms).unwrap_or(0),
             volume: self.volume,
@@ -270,4 +300,68 @@ fn open_track(track: &Track, offset_ms: u64) -> Result<Box<dyn Source<Item = i16
         source = Box::new(source.take_duration(Duration::from_millis(remain)));
     }
     Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Database, scan::scan_file, TrackQuery};
+
+    fn queued() -> AudioState {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let root = db.add_root(".").unwrap();
+        let tracks = ["A.wav", "B.wav", "C.wav", "D.wav"]
+            .map(|name| scan_file(std::path::Path::new(name)).unwrap());
+        db.replace_root_tracks(root.id, &tracks).unwrap();
+        let mut state = AudioState::new(|| Ok(Sink::new_idle().0));
+        state.queue = db.query_tracks(&TrackQuery::default()).unwrap();
+        state.index = Some(1);
+        state
+    }
+
+    #[test]
+    fn file_changes_update_pending_tracks_without_restarting_current_audio() {
+        let mut state = queued();
+        let (sink, _output) = Sink::new_idle();
+        sink.pause();
+        state.sink = Some(sink);
+        let ids = state.snapshot().queue;
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("renamed.wav");
+        // 单声道静音 WAV，验证真正打开的是新路径。
+        let mut wav = b"RIFF\x24\x01\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\x01\0\0".to_vec();
+        wav.resize(44 + 256, 0);
+        std::fs::write(&moved, wav).unwrap();
+        state.handle(Command::Relocate(
+            ids[3],
+            moved.to_string_lossy().into_owned(),
+        ));
+        state.handle(Command::Remove([ids[0], ids[2]].into_iter().collect()));
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.track_id, Some(ids[1]));
+        assert_eq!(snapshot.queue_index, Some(0));
+        assert_eq!(snapshot.queue, [ids[1], ids[3]]);
+        assert!(state.sink.as_ref().unwrap().is_paused());
+        state.handle(Command::Resume);
+        state.handle(Command::Volume(0.5));
+        let (tx, rx) = mpsc::channel();
+        state.handle(Command::Snapshot(tx));
+        let next = rx.recv().unwrap();
+        assert_eq!(next.track_id, Some(ids[3]));
+        assert!(next.playing);
+    }
+
+    #[test]
+    fn volume_at_end_of_queue_does_not_publish_a_stale_paused_song() {
+        let mut state = queued();
+        state.index = Some(3);
+        state.sink = Some(Sink::new_idle().0);
+        state.handle(Command::Volume(0.25));
+        let (tx, rx) = mpsc::channel();
+        state.handle(Command::Snapshot(tx));
+        let snapshot = rx.recv().unwrap();
+        assert_eq!(snapshot.volume, 0.25);
+        assert_eq!(snapshot.track_id, None);
+        assert!(!snapshot.playing);
+    }
 }

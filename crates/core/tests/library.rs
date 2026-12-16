@@ -202,6 +202,72 @@ fn rescan_keeps_song_and_cue_ids_playlist_order_and_cached_lyrics() {
 }
 
 #[test]
+fn failed_traversal_preserves_playlist_and_cached_lyrics() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    let album = music.join("album");
+    fs::create_dir_all(&album).unwrap();
+    write_wav(&album.join("song.wav"));
+    let lib = Library::open(dir.path().join("data")).unwrap();
+    let root = lib.add_root(music.to_str().unwrap()).unwrap();
+    let song = lib.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    let list = lib.create_playlist("歌单").unwrap();
+    lib.add_to_playlist(list.id, &[song.id]).unwrap();
+    let db = Database::open(&lib.data_dir().join("library.sqlite")).unwrap();
+    db.save_lyrics(
+        song.id,
+        &LyricsPayload {
+            source: "local".into(),
+            plain: "原歌词".into(),
+            lines: vec![],
+        },
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(&album).unwrap().permissions();
+        fs::set_permissions(&album, fs::Permissions::from_mode(0o000)).unwrap();
+        // root 运行测试时可能仍然可读。
+        let inaccessible = fs::read_dir(&album).is_err();
+        let partial = lib.rescan_root(root.id);
+        fs::set_permissions(&album, permissions).unwrap();
+        if inaccessible {
+            assert!(partial.is_err());
+        }
+    }
+    let offline = dir.path().join("offline");
+    fs::rename(&music, &offline).unwrap();
+    let attempted = lib.rescan_root(root.id);
+    fs::rename(offline, &music).unwrap();
+    lib.rescan_root(root.id).unwrap();
+    assert_eq!(lib.playlists().unwrap()[0].count, 1);
+    assert_eq!(lib.lyrics_for(song.id).unwrap().plain, "原歌词");
+    assert!(attempted.is_err());
+}
+
+#[test]
+fn enrichment_rejects_another_file_at_the_same_path_after_rescan() {
+    let dir = tempdir().unwrap();
+    let song = dir.path().join("song.wav");
+    write_wav(&song);
+    let lib = Library::open(dir.path().join("data")).unwrap();
+    let root = lib.add_root(dir.path().to_str().unwrap()).unwrap();
+    let before = lib.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    let replacement = dir.path().join("replacement.wav");
+    write_wav(&replacement);
+    fs::rename(replacement, &song).unwrap();
+    lib.rescan_root(root.id).unwrap();
+    let found = Enrichment {
+        lyrics: Some("旧歌歌词".into()),
+        ..Default::default()
+    };
+    assert!(lib.apply_enrichment(before, found, true).is_err());
+    assert!(!song.with_extension("lrc").exists());
+    assert!(read_tags(&song).unwrap().lyrics.is_none());
+}
+
+#[test]
 fn empty_rescan_retires_ids_and_removes_only_missing_associations() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("library.sqlite");

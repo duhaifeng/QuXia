@@ -124,14 +124,23 @@ fn stale_selection_prevents_deleting_the_whole_batch() {
         }
     };
     assert_eq!(tracks.len(), 2);
-    tracks[1].path = "stale.wav".into();
-    tx.send(Cmd::Delete(tracks)).unwrap();
+    let prior_path = std::mem::replace(&mut tracks[1].path, "stale.wav".into());
+    tx.send(Cmd::Delete(tracks.clone())).unwrap();
+    tracks[1].path = prior_path;
     assert!(
         matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Error(msg)) if msg.contains("路径"))
     );
     for name in ["one.wav", "two.wav"] {
         assert_eq!(fs::read(music.join(name)).unwrap(), b"fixture");
     }
+    let replacement = dir.join("replacement");
+    fs::write(&replacement, b"new wav").unwrap();
+    fs::rename(replacement, &tracks[1].path).unwrap();
+    tx.send(Cmd::Delete(tracks.clone())).unwrap();
+    let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(result, Event::Error(_)));
+    assert_eq!(fs::read(&tracks[0].path).unwrap(), b"fixture");
+    assert_eq!(fs::read(&tracks[1].path).unwrap(), b"new wav");
     drop(tx);
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(5)),

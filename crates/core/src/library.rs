@@ -3,7 +3,7 @@ use crate::enrich::{self, TrackFacts};
 use crate::error::{Error, Result};
 use crate::files;
 use crate::lyrics::{parse_lrc, sidecar_candidates};
-use crate::playback::Player;
+use crate::playback::{Command, Player};
 use crate::scan::scan_root;
 use crate::tags::{folder_cover, read_tags, write_cover, write_lyrics_tag, write_tags};
 use crate::types::*;
@@ -230,7 +230,14 @@ impl Library {
             .db
             .track(snapshot.id)?
             .ok_or_else(|| Error::msg("曲目已移除，取消补全"))?;
-        if track.path != snapshot.path || track.cue_index != snapshot.cue_index {
+        if track.path != snapshot.path
+            || track.cue_path != snapshot.cue_path
+            || track.cue_index != snapshot.cue_index
+            || !track
+                .file_version
+                .zip(snapshot.file_version)
+                .is_some_and(|(now, old)| now.same_file(old))
+        {
             return Err(Error::msg("曲目已变更，取消补全"));
         }
         if track.cue_index.is_some() {
@@ -340,6 +347,8 @@ impl Library {
         let name = new_name.unwrap_or_else(|| files::suggested_file_name(&track));
         let dest = files::rename_track(&track, &name)?;
         track.path = dest.to_string_lossy().to_string();
+        self.player
+            .send(Command::Relocate(track.id, track.path.clone()))?;
         files::refresh_track_from_disk(&mut track)?;
         self.db.update_track_meta(&track)?;
         Ok(track)
@@ -352,6 +361,8 @@ impl Library {
             .ok_or_else(|| Error::msg("找不到曲目"))?;
         let dest = files::move_track(&track, Path::new(dest_dir))?;
         track.path = dest.to_string_lossy().to_string();
+        self.player
+            .send(Command::Relocate(track.id, track.path.clone()))?;
         files::refresh_track_from_disk(&mut track)?;
         self.db.update_track_meta(&track)?;
         Ok(track)
@@ -365,7 +376,9 @@ impl Library {
                 }
             }
         }
-        self.db.delete_tracks(ids)
+        self.db.delete_tracks(ids)?;
+        self.player
+            .send(Command::Remove(ids.iter().copied().collect()))
     }
 
     pub fn settings(&self) -> Result<Settings> {

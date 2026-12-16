@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibraryRoot {
@@ -6,11 +7,23 @@ pub struct LibraryRoot {
     pub path: String,
 }
 
+// 文件身份只用于校验尚未执行的操作，不能把索引里的旧路径当作身份凭据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileVersion {
+    #[cfg(unix)]
+    pub(crate) node: (u64, u64),
+    pub(crate) created: Option<SystemTime>,
+    pub(crate) modified: SystemTime,
+    pub(crate) len: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: i64,
     pub root_id: i64,
     pub path: String,
+    #[serde(skip)]
+    pub file_version: Option<FileVersion>,
     pub cue_path: Option<String>,
     pub cue_index: Option<u32>,
     pub start_ms: u64,

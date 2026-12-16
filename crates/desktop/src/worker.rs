@@ -146,7 +146,6 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
     };
     index::start(inbox, shared.clone(), events.clone(), media.clone(), watch);
 
-    let mut playing = false;
     let mut poll = false;
     loop {
         let cmd = if poll {
@@ -220,9 +219,8 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
         };
         let id = snapshot.track_id;
         let changed = restart || id != session.now.id;
-        // sink 已空而音频线程尚未执行下一次 tick 时，再确认一次是否自动切歌。
-        poll = snapshot.playing || (tick && playing && id.is_some());
-        playing = snapshot.playing;
+        let playing = snapshot.playing;
+        poll = playing;
         events.send(Event::Player(snapshot));
         if !playing && (explicit_play || (changed && id.is_some())) {
             events.send(Event::Error(
@@ -329,6 +327,7 @@ fn thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
 fn same_target(expected: &Track, actual: &Track) -> bool {
     expected.id == actual.id
         && expected.path == actual.path
+        && expected.file_version == actual.file_version
         && expected.cue_path == actual.cue_path
         && expected.cue_index == actual.cue_index
 }
