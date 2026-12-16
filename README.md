@@ -8,7 +8,7 @@
 
 ```bash
 cargo test --workspace --locked
-cargo run --release --locked
+./restart.sh --release
 ```
 
 ## 使用
@@ -22,11 +22,11 @@ cargo run --release --locked
 ## 打包
 
 ```bash
-bash packaging/linux.sh  # Linux，需 dpkg-dev
-bash packaging/macos.sh  # macOS，生成本机架构的 app 和 dmg
+./package-deb.sh  # Linux amd64 的 .deb；其他系统需 Docker
+./package-mac.sh  # macOS，生成本机架构的 app 和 zip
 ```
 
-产物在 `target/release/bundle/native/`。Debian 包名 `qu-xia`，命令 `quxia`，系统依赖由构建环境决定。macOS 脚本仅使用本机临时签名，不包含公证。
+产物在 `dist/`。Debian 包名 `qu-xia`，命令 `quxia`，系统依赖由构建环境决定。macOS 脚本仅使用本机临时签名，不包含公证。旧入口 `packaging/linux.sh`、`packaging/macos.sh` 仍可用，产物在 `target/release/bundle/native/`。
 
 ## 能力
 
