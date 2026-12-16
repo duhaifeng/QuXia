@@ -1,5 +1,9 @@
+use quxia_core::db::Database;
+use quxia_core::enrich::Enrichment;
 use quxia_core::library::Library;
-use quxia_core::types::TrackQuery;
+use quxia_core::scan::scan_root;
+use quxia_core::tags::{read_tags, write_tags};
+use quxia_core::types::{LyricsPayload, TagEdit, TrackQuery};
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -80,4 +84,253 @@ fn expands_cue_sheet_into_tracks() {
     assert_eq!(tracks[0].title, "One");
     assert_eq!(tracks[1].title, "Two");
     assert_eq!(tracks[1].start_ms, 5000);
+}
+
+#[test]
+fn queue_keeps_view_order_and_rejects_a_missing_start_track() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    fs::create_dir(&music).unwrap();
+    write_wav(&music.join("first.wav"));
+    write_wav(&music.join("second.wav"));
+    let lib = Library::open(dir.path().join("data")).unwrap();
+    lib.add_root(music.to_str().unwrap()).unwrap();
+    let songs = lib.query_tracks(&TrackQuery::default()).unwrap();
+    let ids = [songs[1].id, i64::MAX, songs[0].id];
+    assert!(lib.play_tracks(&ids, Some(i64::MAX)).is_err());
+    let db = Database::open(&lib.data_dir().join("library.sqlite")).unwrap();
+    let tracks = db.queue_tracks(&ids).unwrap();
+    assert_eq!(
+        tracks.iter().map(|track| track.id).collect::<Vec<_>>(),
+        [ids[0], ids[2]]
+    );
+}
+
+#[test]
+fn edited_song_moves_with_lyrics_and_can_be_deleted() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    let target = music.join("Album");
+    fs::create_dir_all(&target).unwrap();
+    write_wav(&music.join("old.wav"));
+    fs::write(music.join("old.lrc"), "words").unwrap();
+    let lib = Library::open(dir.path().join("data")).unwrap();
+    lib.add_root(music.to_str().unwrap()).unwrap();
+    let id = lib.query_tracks(&TrackQuery::default()).unwrap()[0].id;
+    lib.update_tags(
+        id,
+        TagEdit {
+            title: Some("新标题".into()),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: Some(5),
+            disc_number: None,
+            year: None,
+            genre: None,
+        },
+    )
+    .unwrap();
+    lib.rename_track(id, Some("new.wav".into())).unwrap();
+    lib.move_track(id, target.to_str().unwrap()).unwrap();
+    assert_eq!(
+        read_tags(&target.join("new.wav")).unwrap().title.as_deref(),
+        Some("新标题")
+    );
+    assert_eq!(fs::read_to_string(target.join("new.lrc")).unwrap(), "words");
+    lib.delete_tracks(&[id], true).unwrap();
+    assert!(!target.join("new.wav").exists() && !target.join("new.lrc").exists());
+    assert!(lib.track(id).unwrap().is_none());
+}
+
+#[test]
+fn rescan_keeps_song_and_cue_ids_playlist_order_and_cached_lyrics() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    fs::create_dir(&music).unwrap();
+    let db = Database::open(&dir.path().join("library.sqlite")).unwrap();
+    let root = db.add_root(music.to_str().unwrap()).unwrap();
+    write_wav(&music.join("single.wav"));
+    write_wav(&music.join("album.wav"));
+    fs::write(
+        music.join("album.cue"),
+        "FILE \"album.wav\" WAVE\nTRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Two\"\nINDEX 01 00:05:00\n",
+    )
+    .unwrap();
+    let mut scan = scan_root(&music).unwrap();
+    db.replace_root_tracks(root.id, &scan).unwrap();
+    let original = db.query_tracks(&TrackQuery::default()).unwrap();
+    let single = original.iter().find(|t| t.cue_index.is_none()).unwrap();
+    let second = original.iter().find(|t| t.cue_index == Some(2)).unwrap();
+    let list = db.create_playlist("list").unwrap();
+    db.add_to_playlist(list.id, &[single.id, second.id])
+        .unwrap();
+    db.save_lyrics(
+        second.id,
+        &LyricsPayload {
+            source: "local".into(),
+            lines: vec![],
+            plain: "second only".into(),
+        },
+    )
+    .unwrap();
+
+    scan.rotate_left(1);
+    scan.iter_mut()
+        .find(|t| t.cue_index == Some(2))
+        .unwrap()
+        .title = "Updated".into();
+    db.replace_root_tracks(root.id, &scan).unwrap();
+    for old in original {
+        let current = db.track(old.id).unwrap().unwrap();
+        assert_eq!((current.path, current.cue_index), (old.path, old.cue_index));
+    }
+    let tracks = db
+        .query_tracks(&TrackQuery {
+            view: "playlist".into(),
+            playlist_id: Some(list.id),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(tracks[0].file_name, "single.wav");
+    assert_eq!(tracks[1].title, "Updated");
+    assert!(tracks[1].has_lyrics);
+    assert_eq!(
+        db.load_lyrics(tracks[1].id).unwrap().unwrap().1,
+        "second only"
+    );
+}
+
+#[test]
+fn empty_rescan_retires_ids_and_removes_only_missing_associations() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("library.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    let root = db.add_root(dir.path().to_str().unwrap()).unwrap();
+    write_wav(&dir.path().join("old.wav"));
+    db.replace_root_tracks(root.id, &scan_root(dir.path()).unwrap())
+        .unwrap();
+    let old = db.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    let list = db.create_playlist("list").unwrap();
+    db.add_to_playlist(list.id, &[old.id]).unwrap();
+    db.save_lyrics(
+        old.id,
+        &LyricsPayload {
+            source: "local".into(),
+            lines: vec![],
+            plain: "old".into(),
+        },
+    )
+    .unwrap();
+    fs::remove_file(&old.path).unwrap();
+    db.replace_root_tracks(root.id, &[]).unwrap();
+    drop(db);
+
+    let db = Database::open(&db_path).unwrap();
+    write_wav(&dir.path().join("new.wav"));
+    db.replace_root_tracks(root.id, &scan_root(dir.path()).unwrap())
+        .unwrap();
+    assert!(db.track(old.id).unwrap().is_none());
+    assert!(db.load_lyrics(old.id).unwrap().is_none());
+    assert_eq!(db.playlists().unwrap()[0].count, 0);
+}
+
+#[test]
+fn late_scan_cannot_replace_another_root_after_removal() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("library.sqlite")).unwrap();
+    let first = db.add_root(dir.path().to_str().unwrap()).unwrap();
+    write_wav(&dir.path().join("song.wav"));
+    let scan = scan_root(dir.path()).unwrap();
+    db.replace_root_tracks(first.id, &scan).unwrap();
+    let old = db.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    let list = db.create_playlist("list").unwrap();
+    db.add_to_playlist(list.id, &[old.id]).unwrap();
+    db.remove_root(first.id).unwrap();
+    let second = db.add_root(dir.path().to_str().unwrap()).unwrap();
+    db.replace_root_tracks(second.id, &scan).unwrap();
+    assert!(db.replace_root_tracks(first.id, &[]).is_err());
+    assert_eq!(db.query_tracks(&TrackQuery::default()).unwrap().len(), 1);
+    assert!(db.track(old.id).unwrap().is_none());
+    assert_eq!(db.playlists().unwrap()[0].count, 0);
+}
+
+#[test]
+fn stale_enrichment_rejects_mismatched_path_cue_or_removed_song_before_writing() {
+    let dir = tempdir().unwrap();
+    let song = dir.path().join("old.wav");
+    write_wav(&song);
+    let library = Library::open(dir.path().join("data")).unwrap();
+    let root = library.add_root(dir.path().to_str().unwrap()).unwrap();
+    let old = library
+        .query_tracks(&TrackQuery::default())
+        .unwrap()
+        .remove(0);
+    let found = Enrichment {
+        lyrics: Some("stale".into()),
+        ..Default::default()
+    };
+    let mut wrong_cue = old.clone();
+    wrong_cue.cue_index = Some(1);
+    assert!(library
+        .apply_enrichment(wrong_cue, found.clone(), true)
+        .is_err());
+    let renamed = library
+        .rename_track(old.id, Some("new.wav".into()))
+        .unwrap();
+    write_wav(&song);
+    assert!(library.apply_enrichment(old, found.clone(), true).is_err());
+    fs::remove_file(&renamed.path).unwrap();
+    library.rescan_root(root.id).unwrap();
+    assert!(library.apply_enrichment(renamed, found, true).is_err());
+    assert!(!song.with_extension("lrc").exists());
+    assert!(!dir.path().join("new.lrc").exists());
+}
+
+#[test]
+fn enrichment_rechecks_local_edits_and_only_fills_missing_fields() {
+    let dir = tempdir().unwrap();
+    let song = dir.path().join("song.wav");
+    write_wav(&song);
+    let library = Library::open(dir.path().join("data")).unwrap();
+    library.add_root(dir.path().to_str().unwrap()).unwrap();
+    let old = library
+        .query_tracks(&TrackQuery::default())
+        .unwrap()
+        .remove(0);
+    write_tags(
+        &song,
+        &TagEdit {
+            artist: Some("Local artist".into()),
+            title: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+        },
+    )
+    .unwrap();
+    fs::write(song.with_extension("lrc"), "Local lyrics").unwrap();
+    fs::write(dir.path().join("cover.jpg"), b"local").unwrap();
+    let found = Enrichment {
+        artist: Some("Online artist".into()),
+        album: Some("Online album".into()),
+        lyrics: Some("Online lyrics".into()),
+        cover: Some(vec![1, 2, 3]),
+        ..Default::default()
+    };
+    let updated = library.apply_enrichment(old, found, true).unwrap();
+    assert_eq!(updated.artist, "Local artist");
+    assert_eq!(updated.album, "Online album");
+    assert!(updated.has_lyrics && updated.has_cover);
+    let tags = read_tags(&song).unwrap();
+    assert_eq!(tags.artist.as_deref(), Some("Local artist"));
+    assert_eq!(tags.album.as_deref(), Some("Online album"));
+    assert!(tags.cover.is_none() && tags.lyrics.is_none());
+    assert_eq!(
+        fs::read_to_string(song.with_extension("lrc")).unwrap(),
+        "Local lyrics"
+    );
 }

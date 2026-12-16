@@ -1,0 +1,334 @@
+use eframe::egui;
+use quxia_core::*;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+mod index;
+#[cfg(test)]
+mod tests;
+
+pub enum Cmd {
+    Reload,
+    AddRoot(String),
+    Rescan,
+    Play(Vec<i64>, i64),
+    Toggle,
+    Prev,
+    Next,
+    Seek(u64),
+    Volume(f32),
+    Settings(Settings),
+    CreatePlaylist(String),
+    AddTo(i64, Vec<i64>),
+    RemoveFrom(i64, Vec<i64>),
+    Edit(Track, TagEdit),
+    Rename(Track, String),
+    Move(Track, String),
+    Delete(Vec<Track>),
+    Enrich(Track),
+}
+
+pub enum Event {
+    Catalog(Catalog),
+    Settings(Settings),
+    Player(PlayerSnapshot),
+    Media(i64, Option<egui::ColorImage>, LyricsPayload),
+    Info(String),
+    Error(String),
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    pub tracks: Vec<Track>,
+    pub folders: Vec<FolderNode>,
+    pub playlists: Vec<Playlist>,
+    pub members: std::collections::HashMap<i64, Vec<i64>>,
+}
+
+#[derive(Clone)]
+struct Events(Sender<Event>, egui::Context);
+
+impl Events {
+    fn send(&self, event: Event) {
+        if self.0.send(event).is_ok() {
+            self.1.request_repaint();
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Current {
+    id: Option<i64>,
+    generation: u64,
+}
+
+impl Current {
+    fn select(&mut self, id: Option<i64>) {
+        self.id = id;
+        self.generation += 1;
+    }
+}
+
+struct Session {
+    library: Library,
+    now: Current,
+    settings: Settings,
+}
+
+struct Lookup {
+    track: Track,
+    // 手动补全针对选中的文件，不因切歌取消。
+    automatic: Option<Current>,
+}
+
+impl Lookup {
+    fn valid(&self, session: &Session) -> bool {
+        self.automatic.is_none_or(|request| {
+            session.settings.auto_enrich
+                && request == session.now
+                && request.id == Some(self.track.id)
+        })
+    }
+}
+
+enum Job {
+    Command(Cmd),
+    Found(Lookup, Result<enrich::Enrichment>),
+    Quit,
+}
+
+pub fn start(ctx: egui::Context, dir: PathBuf, readonly: bool) -> (Sender<Cmd>, Receiver<Event>) {
+    let (cmd, commands) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let events = Events(tx, ctx);
+        if let Err(err) = run(commands, &events, dir, readonly) {
+            events.send(Event::Error(err.to_string()));
+        }
+    });
+    (cmd, rx)
+}
+
+fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -> Result<()> {
+    // Library::open 会初始化 SQLite；只读原型不能直接打开正式索引。
+    if readonly {
+        let original = Library::default_data_dir();
+        if dir == original
+            || dir
+                .canonicalize()
+                .is_ok_and(|path| original.canonicalize().ok() == Some(path))
+            || dir.join("library.sqlite").is_symlink()
+        {
+            return Err(Error::msg("只读模式请将 QUXIA_DATA_DIR 指向曲库索引的副本"));
+        }
+    }
+    let library = Library::open(dir)?;
+    let mut settings = library.settings()?;
+    settings.auto_enrich &= !readonly;
+    events.send(Event::Settings(settings.clone()));
+    events.send(Event::Player(library.player_snapshot()?));
+    let shared = Arc::new(Mutex::new(Session {
+        library,
+        now: Current::default(),
+        settings,
+    }));
+    let media = media_thread(shared.clone(), events.clone());
+    let (jobs, inbox) = mpsc::channel();
+    let (lookups, searches) = mpsc::channel();
+    let watch = if readonly {
+        None
+    } else {
+        lookup_thread(searches, jobs.clone(), Arc::downgrade(&shared));
+        Some(index::watch_thread(jobs.clone(), events.clone()))
+    };
+    index::start(inbox, shared.clone(), events.clone(), media.clone(), watch);
+
+    let mut playing = false;
+    let mut poll = false;
+    loop {
+        let cmd = if poll {
+            match commands.recv_timeout(Duration::from_millis(250)) {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(cmd) = commands.recv() else { break };
+            Some(cmd)
+        };
+        let mut session = shared.lock().unwrap();
+        let lib = &session.library;
+        let restart = matches!(cmd, Some(Cmd::Play(..) | Cmd::Prev | Cmd::Next));
+        let explicit_play = matches!(cmd, Some(Cmd::Play(..)));
+        let tick = cmd.is_none();
+        let result = match cmd {
+            None => lib.player_snapshot(),
+            Some(Cmd::Play(ids, start)) => match lib.track(start) {
+                Ok(Some(_)) if ids.contains(&start) => lib.play_tracks(&ids, Some(start)),
+                Ok(_) => {
+                    events.send(Event::Error("目标曲目已不在播放队列或曲库中".into()));
+                    continue;
+                }
+                Err(err) => Err(err),
+            },
+            Some(Cmd::Toggle) => lib.toggle_playback(),
+            Some(Cmd::Prev) => lib.prev_track(),
+            Some(Cmd::Next) => lib.next_track(),
+            Some(Cmd::Seek(ms)) => lib.seek(ms),
+            Some(Cmd::Volume(volume)) => {
+                let volume = volume.clamp(0.0, 1.0);
+                session.settings.volume = volume;
+                session.library.set_volume(volume)
+            }
+            Some(Cmd::Settings(mut settings)) => {
+                settings.auto_enrich &= !readonly;
+                settings.volume = session.settings.volume;
+                if let Err(err) = lib.save_settings(&settings) {
+                    events.send(Event::Error(err.to_string()));
+                } else {
+                    session.settings = settings;
+                }
+                events.send(Event::Settings(session.settings.clone()));
+                continue;
+            }
+            Some(cmd) if readonly && !matches!(cmd, Cmd::Reload) => {
+                events.send(Event::Error("只读模式不能修改曲库或补全文件".into()));
+                continue;
+            }
+            Some(Cmd::Enrich(track)) => {
+                let _ = lookups.send(Lookup {
+                    track,
+                    automatic: None,
+                });
+                continue;
+            }
+            Some(cmd) => {
+                let _ = jobs.send(Job::Command(cmd));
+                continue;
+            }
+        };
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                events.send(Event::Error(err.to_string()));
+                poll = !tick;
+                continue;
+            }
+        };
+        let id = snapshot.track_id;
+        let changed = restart || id != session.now.id;
+        // sink 已空而音频线程尚未执行下一次 tick 时，再确认一次是否自动切歌。
+        poll = snapshot.playing || (tick && playing && id.is_some());
+        playing = snapshot.playing;
+        events.send(Event::Player(snapshot));
+        if !playing && (explicit_play || (changed && id.is_some())) {
+            events.send(Event::Error(
+                "无法播放曲目，请检查音频文件、格式及输出设备".into(),
+            ));
+        }
+        if changed {
+            session.now.select(id);
+            if let Some(id) = id {
+                let _ = media.send(session.now);
+                if session.settings.auto_enrich && playing {
+                    match session.library.track(id) {
+                        Ok(Some(track)) => {
+                            let _ = lookups.send(Lookup {
+                                track,
+                                automatic: Some(session.now),
+                            });
+                        }
+                        Err(err) => events.send(Event::Error(err.to_string())),
+                        Ok(None) => {}
+                    }
+                }
+            }
+        }
+    }
+    let _ = jobs.send(Job::Quit);
+    Ok(())
+}
+
+fn lookup_thread(
+    searches: Receiver<Lookup>,
+    jobs: Sender<Job>,
+    shared: std::sync::Weak<Mutex<Session>>,
+) {
+    thread::spawn(move || {
+        for request in searches {
+            if !shared
+                .upgrade()
+                .is_some_and(|session| request.valid(&session.lock().unwrap()))
+            {
+                continue;
+            }
+            let (lyrics, meta) = Library::enrich_needs(&request.track);
+            if !lyrics && !meta && request.automatic.is_some() {
+                continue;
+            }
+            let found = if lyrics || meta {
+                enrich::lookup(&Library::enrich_facts(&request.track), lyrics, meta)
+            } else {
+                Ok(enrich::Enrichment::default())
+            };
+            if jobs.send(Job::Found(request, found)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+fn media_thread(shared: Arc<Mutex<Session>>, events: Events) -> Sender<Current> {
+    let (tx, rx) = mpsc::channel::<Current>();
+    thread::spawn(move || {
+        for request in rx {
+            let Some(id) = request.id else { continue };
+            let (cover, lyrics) = {
+                let session = shared.lock().unwrap();
+                if request != session.now {
+                    continue;
+                }
+                (
+                    session.library.cover_bytes(id),
+                    session.library.lyrics_for(id),
+                )
+            };
+            let image = cover.ok().flatten().as_deref().and_then(thumbnail);
+            let session = shared.lock().unwrap();
+            if request == session.now {
+                let lyrics = lyrics.unwrap_or_else(|err| {
+                    events.send(Event::Error(err.to_string()));
+                    LyricsPayload {
+                        source: "none".into(),
+                        plain: String::new(),
+                        lines: Vec::new(),
+                    }
+                });
+                events.send(Event::Media(id, image, lyrics));
+            }
+        }
+    });
+    tx
+}
+
+fn thumbnail(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let pixels = if image.width().max(image.height()) > 512 {
+        image.thumbnail(512, 512)
+    } else {
+        image
+    }
+    .into_rgba8();
+    let size = [pixels.width() as usize, pixels.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+}
+
+fn same_target(expected: &Track, actual: &Track) -> bool {
+    expected.id == actual.id
+        && expected.path == actual.path
+        && expected.cue_path == actual.cue_path
+        && expected.cue_index == actual.cue_index
+}

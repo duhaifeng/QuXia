@@ -1,10 +1,10 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::scan::ScannedTrack;
 use crate::types::{
     FolderNode, LibraryRoot, LyricsPayload, NamedCount, Playlist, Settings, Track, TrackQuery,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 pub struct Database {
@@ -66,19 +66,48 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS playlist_tracks_by_track ON playlist_tracks(track_id);
+            -- 仅当前连接清理关联，旧客户端仍可能用整表删除再插入的方式重扫。
+            CREATE TEMP TRIGGER remove_track_links AFTER DELETE ON main.tracks
+            BEGIN
+                DELETE FROM playlist_tracks WHERE track_id = OLD.id;
+                DELETE FROM lyrics WHERE track_id = OLD.id;
+            END;
+
+            -- 旧库的 INTEGER PRIMARY KEY 会复用已删除的编号，空库也要记住分配上限。
+            CREATE TABLE IF NOT EXISTS scan_ids (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                last_root INTEGER NOT NULL,
+                last_track INTEGER NOT NULL
+            );
+            INSERT INTO scan_ids
+            SELECT 1, COALESCE((SELECT MAX(id) FROM roots), 0),
+                MAX(COALESCE((SELECT MAX(id) FROM tracks), 0),
+                    COALESCE((SELECT MAX(track_id) FROM playlist_tracks), 0),
+                    COALESCE((SELECT MAX(track_id) FROM lyrics), 0))
+            ON CONFLICT(singleton) DO UPDATE SET
+                last_root = MAX(last_root, excluded.last_root),
+                last_track = MAX(last_track, excluded.last_track);
             ",
         )?;
         Ok(Self { conn })
     }
 
     pub fn add_root(&self, path: &str) -> Result<LibraryRoot> {
-        self.conn
-            .execute("INSERT OR IGNORE INTO roots(path) VALUES (?1)", params![path])?;
-        let id: i64 = self.conn.query_row(
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO roots(id, path) SELECT last_root + 1, ?1 FROM scan_ids",
+            params![path],
+        )?;
+        if inserted != 0 {
+            tx.execute("UPDATE scan_ids SET last_root = last_root + 1", [])?;
+        }
+        let id: i64 = tx.query_row(
             "SELECT id FROM roots WHERE path = ?1",
             params![path],
             |row| row.get(0),
         )?;
+        tx.commit()?;
         Ok(LibraryRoot {
             id,
             path: path.to_string(),
@@ -86,15 +115,17 @@ impl Database {
     }
 
     pub fn remove_root(&self, root_id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM tracks WHERE root_id = ?1", params![root_id])?;
-        self.conn
-            .execute("DELETE FROM roots WHERE id = ?1", params![root_id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM tracks WHERE root_id = ?1", params![root_id])?;
+        tx.execute("DELETE FROM roots WHERE id = ?1", params![root_id])?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn roots(&self) -> Result<Vec<LibraryRoot>> {
-        let mut stmt = self.conn.prepare("SELECT id, path FROM roots ORDER BY path")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, path FROM roots ORDER BY path")?;
         let rows = stmt.query_map([], |row| {
             Ok(LibraryRoot {
                 id: row.get(0)?,
@@ -106,16 +137,48 @@ impl Database {
 
     pub fn replace_root_tracks(&self, root_id: i64, tracks: &[ScannedTrack]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM tracks WHERE root_id = ?1", params![root_id])?;
+        let mut last_id: i64 = tx
+            .query_row(
+                "SELECT last_track FROM scan_ids WHERE EXISTS (SELECT 1 FROM roots WHERE id = ?1)",
+                params![root_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::msg("曲库目录已移除"))?;
+        // SQLite 的 UNIQUE(path, cue_index) 不能匹配 cue_index 为 NULL 的单曲。
+        let mut previous = {
+            let mut stmt =
+                tx.prepare("SELECT path, cue_index, id FROM tracks WHERE root_id = ?1")?;
+            let rows = stmt.query_map(params![root_id], |row| {
+                let key = (row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?);
+                Ok((key, row.get::<_, i64>(2)?))
+            })?;
+            rows.collect::<rusqlite::Result<HashMap<_, _>>>()?
+        };
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO tracks(
                     root_id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album,
                     album_artist, track_number, disc_number, duration_ms, year, genre, has_cover,
-                    has_lyrics, file_name, folder
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                    has_lyrics, file_name, folder, id
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+                    ?17 OR EXISTS (SELECT 1 FROM lyrics WHERE track_id = ?20),?18,?19,?20)
+                ON CONFLICT(id) DO UPDATE SET
+                    (cue_path, start_ms, end_ms, title, artist, album, album_artist, track_number,
+                     disc_number, duration_ms, year, genre, has_cover, has_lyrics) =
+                    (?3,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,excluded.has_lyrics)",
             )?;
             for track in tracks {
+                let key = (track.path.to_string_lossy().into_owned(), track.cue_index);
+                let id = match previous.remove(&key) {
+                    Some(id) => id,
+                    None => {
+                        last_id = last_id
+                            .checked_add(1)
+                            .ok_or_else(|| Error::msg("曲目编号已耗尽"))?;
+                        last_id
+                    }
+                };
                 let file_name = track
                     .path
                     .file_name()
@@ -128,8 +191,8 @@ impl Database {
                     .unwrap_or_default();
                 stmt.execute(params![
                     root_id,
-                    track.path.to_string_lossy(),
-                    track.cue_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    key.0,
+                    track.cue_path.as_ref().map(|p| p.to_string_lossy()),
                     track.cue_index,
                     track.start_ms as i64,
                     track.end_ms.map(|v| v as i64),
@@ -146,9 +209,15 @@ impl Database {
                     track.has_lyrics as i64,
                     file_name,
                     folder,
+                    id,
                 ])?;
             }
+            let mut delete = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+            for id in previous.into_values() {
+                delete.execute(params![id])?;
+            }
         }
+        tx.execute("UPDATE scan_ids SET last_track = ?1", params![last_id])?;
         tx.commit()?;
         Ok(())
     }
@@ -202,7 +271,9 @@ impl Database {
         }
 
         if let Some(search) = query.search.as_ref().filter(|s| !s.trim().is_empty()) {
-            sql.push_str(" AND (title LIKE ? OR artist LIKE ? OR album LIKE ? OR file_name LIKE ?)");
+            sql.push_str(
+                " AND (title LIKE ? OR artist LIKE ? OR album LIKE ? OR file_name LIKE ?)",
+            );
             let like = format!("%{}%", search.trim());
             for _ in 0..4 {
                 values.push(Box::new(like.clone()));
@@ -237,17 +308,32 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    const TRACK_BY_ID: &'static str =
+        "SELECT id, root_id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album,
+                        album_artist, track_number, disc_number, duration_ms, year, genre, has_cover,
+                        has_lyrics, file_name, folder FROM tracks WHERE id = ?1";
+
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
         self.conn
-            .query_row(
-                "SELECT id, root_id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album,
-                        album_artist, track_number, disc_number, duration_ms, year, genre, has_cover,
-                        has_lyrics, file_name, folder FROM tracks WHERE id = ?1",
-                params![id],
-                map_track,
-            )
+            .query_row(Self::TRACK_BY_ID, params![id], map_track)
             .optional()
             .map_err(Into::into)
+    }
+
+    // 整条队列使用同一个索引快照，避免逐曲编译查询和重复获取读锁。
+    pub fn queue_tracks(&self, ids: &[i64]) -> Result<Vec<Track>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut tracks = Vec::with_capacity(ids.len());
+        {
+            let mut stmt = tx.prepare(Self::TRACK_BY_ID)?;
+            for id in ids {
+                if let Some(track) = stmt.query_row([id], map_track).optional()? {
+                    tracks.push(track);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(tracks)
     }
 
     pub fn albums(&self) -> Result<Vec<NamedCount>> {
@@ -311,14 +397,18 @@ impl Database {
     }
 
     pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
-        self.conn
-            .execute("UPDATE playlists SET name = ?1 WHERE id = ?2", params![name, id])?;
+        self.conn.execute(
+            "UPDATE playlists SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
         Ok(())
     }
 
     pub fn delete_playlist(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM playlist_tracks WHERE playlist_id = ?1", params![id])?;
+        self.conn.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )?;
         self.conn
             .execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
         Ok(())
@@ -376,14 +466,11 @@ impl Database {
     }
 
     pub fn delete_tracks(&self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
         for id in ids {
-            self.conn
-                .execute("DELETE FROM playlist_tracks WHERE track_id = ?1", params![id])?;
-            self.conn
-                .execute("DELETE FROM lyrics WHERE track_id = ?1", params![id])?;
-            self.conn
-                .execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
+            tx.execute("DELETE FROM tracks WHERE id = ?1", params![id])?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -440,7 +527,10 @@ impl Database {
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
         let pairs = [
-            ("auto_enrich", if settings.auto_enrich { "1" } else { "0" }.to_string()),
+            (
+                "auto_enrich",
+                if settings.auto_enrich { "1" } else { "0" }.to_string(),
+            ),
             (
                 "lyrics_visible",
                 if settings.lyrics_visible { "1" } else { "0" }.to_string(),

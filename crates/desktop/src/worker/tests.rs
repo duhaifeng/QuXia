@@ -1,0 +1,157 @@
+use super::*;
+use std::fs;
+
+#[test]
+fn returning_to_the_same_song_does_not_accept_an_earlier_request() {
+    let mut now = Current::default();
+    now.select(Some(7));
+    let first = now;
+    now.select(Some(9));
+    now.select(Some(7));
+    assert_ne!(first, now);
+    let second = now;
+    now.select(Some(7));
+    assert_ne!(second, now);
+}
+
+#[test]
+fn readonly_starts_with_catalog_and_settings_and_cannot_delete_or_enrich() {
+    let dir = std::env::temp_dir().join(format!("quxia-worker-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let audio = dir.join("song.wav");
+    fs::write(&audio, b"fixture").unwrap();
+    let db = db::Database::open(&dir.join("library.sqlite")).unwrap();
+    let root = db.add_root(dir.to_str().unwrap()).unwrap();
+    db.replace_root_tracks(root.id, &[scan::scan_file(&audio).unwrap()])
+        .unwrap();
+    let track = db.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    let playlist = db.create_playlist("播放顺序").unwrap();
+    db.add_to_playlist(playlist.id, &[track.id]).unwrap();
+    drop(db);
+
+    let (tx, rx) = start(egui::Context::default(), dir.clone(), true);
+    let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut seen = [false; 3];
+    for _ in 0..3 {
+        match receive() {
+            Event::Player(player) => {
+                assert!(!player.playing);
+                seen[0] = true;
+            }
+            Event::Settings(settings) => {
+                assert!(!settings.auto_enrich);
+                seen[1] = true;
+            }
+            Event::Catalog(catalog) => {
+                assert_eq!(catalog.tracks[0].path, track.path);
+                assert_eq!(catalog.folders[0].root_id, root.id);
+                assert_eq!(catalog.members[&playlist.id], [track.id]);
+                seen[2] = true;
+            }
+            _ => panic!("启动时未返回预期状态"),
+        }
+    }
+    assert!(seen.into_iter().all(|value| value));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(350)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    tx.send(Cmd::Play(vec![track.id], track.id + 1)).unwrap();
+    assert!(matches!(receive(), Event::Error(msg) if msg.contains("曲目")));
+    tx.send(Cmd::Settings(Settings {
+        lyrics_visible: false,
+        ..Settings::default()
+    }))
+    .unwrap();
+    assert!(matches!(receive(), Event::Settings(s) if !s.auto_enrich && !s.lyrics_visible));
+    for cmd in [Cmd::Delete(vec![track.clone()]), Cmd::Enrich(track)] {
+        tx.send(cmd).unwrap();
+        assert!(matches!(receive(), Event::Error(text) if text.contains("只读")));
+    }
+    assert_eq!(fs::read(&audio).unwrap(), b"fixture");
+    drop(tx);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(3)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let saved = db::Database::open(&dir.join("library.sqlite"))
+        .unwrap()
+        .settings()
+        .unwrap();
+    assert!(!saved.lyrics_visible && !saved.auto_enrich);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reused_id_or_different_cue_track_is_not_a_write_target() {
+    let db = db::Database::open(std::path::Path::new(":memory:")).unwrap();
+    let root = db.add_root(".").unwrap();
+    let mut row = scan::scan_file(std::path::Path::new("album.wav")).unwrap();
+    row.cue_index = Some(1);
+    row.cue_path = Some("album.cue".into());
+    db.replace_root_tracks(root.id, &[row]).unwrap();
+    let original = db.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    let mut changed = original.clone();
+    changed.title = "人工更正".into();
+    assert!(same_target(&original, &changed));
+    changed.path = "other.wav".into();
+    assert!(!same_target(&original, &changed));
+    changed = original.clone();
+    changed.cue_index = Some(2);
+    assert!(!same_target(&original, &changed));
+    changed = original.clone();
+    changed.cue_path = Some("other.cue".into());
+    assert!(!same_target(&original, &changed));
+}
+
+#[test]
+fn stale_selection_prevents_deleting_the_whole_batch() {
+    let dir = std::env::temp_dir().join(format!("quxia-worker-delete-{}", std::process::id()));
+    let music = dir.join("music");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&music).unwrap();
+    for name in ["one.wav", "two.wav"] {
+        fs::write(music.join(name), b"fixture").unwrap();
+    }
+    let (tx, rx) = start(egui::Context::default(), dir.clone(), false);
+    tx.send(Cmd::AddRoot(music.to_string_lossy().into_owned()))
+        .unwrap();
+    let mut tracks = loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Catalog(catalog) if !catalog.tracks.is_empty() => break catalog.tracks,
+            Event::Error(err) => panic!("{err}"),
+            _ => {}
+        }
+    };
+    assert_eq!(tracks.len(), 2);
+    tracks[1].path = "stale.wav".into();
+    tx.send(Cmd::Delete(tracks)).unwrap();
+    assert!(
+        matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Error(msg)) if msg.contains("路径"))
+    );
+    for name in ["one.wav", "two.wav"] {
+        assert_eq!(fs::read(music.join(name)).unwrap(), b"fixture");
+    }
+    drop(tx);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cover_is_downscaled_and_bad_bytes_are_ignored() {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1024, 512)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    let cover = thumbnail(bytes.get_ref()).unwrap();
+    assert_eq!(cover.size, [512, 256]);
+    let mut small = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(40, 20)
+        .write_to(&mut small, image::ImageFormat::Jpeg)
+        .unwrap();
+    assert_eq!(thumbnail(small.get_ref()).unwrap().size, [40, 20]);
+    assert!(thumbnail(b"bad cover").is_none());
+}

@@ -75,9 +75,7 @@ impl Player {
     }
 
     fn send(&self, command: Command) -> Result<()> {
-        self.tx
-            .send(command)
-            .map_err(|e| Error::msg(e.to_string()))
+        self.tx.send(command).map_err(|e| Error::msg(e.to_string()))
     }
 }
 
@@ -139,7 +137,7 @@ impl AudioState {
             Command::Play { tracks, index } => {
                 self.queue = tracks;
                 self.index = Some(index.min(self.queue.len().saturating_sub(1)));
-                self.start_current(0);
+                self.start_current(0, false);
             }
             Command::Toggle => {
                 if let Some(sink) = &self.sink {
@@ -166,7 +164,10 @@ impl AudioState {
             }
             Command::Next => self.skip(1),
             Command::Prev => self.skip(-1),
-            Command::Seek(position_ms) => self.start_current(position_ms),
+            Command::Seek(position_ms) => {
+                let paused = self.sink.as_ref().is_some_and(Sink::is_paused);
+                self.start_current(position_ms, paused);
+            }
             Command::Volume(volume) => {
                 self.volume = volume;
                 if let Some(sink) = &self.sink {
@@ -194,7 +195,7 @@ impl AudioState {
         let Some(index) = self.index else { return };
         let next = index as i32 + delta;
         if next < 0 {
-            self.start_current(0);
+            self.start_current(0, false);
             return;
         }
         if next as usize >= self.queue.len() {
@@ -203,18 +204,24 @@ impl AudioState {
             return;
         }
         self.index = Some(next as usize);
-        self.start_current(0);
+        self.start_current(0, false);
     }
 
-    fn start_current(&mut self, offset_ms: u64) {
+    fn start_current(&mut self, offset_ms: u64, paused: bool) {
         let Some(index) = self.index else { return };
-        let Some(track) = self.queue.get(index).cloned() else { return };
+        let Some(track) = self.queue.get(index).cloned() else {
+            return;
+        };
+        self.sink = None;
         match open_track(&track, offset_ms) {
             Ok(source) => match Sink::try_new(&self.handle) {
                 Ok(sink) => {
                     sink.set_volume(self.volume);
+                    // 新建的 sink 默认播放，在送入第一个采样之前恢复暂停状态。
+                    if paused {
+                        sink.pause();
+                    }
                     sink.append(source);
-                    sink.play();
                     self.started_at_ms = offset_ms;
                     self.sink = Some(sink);
                 }
@@ -222,7 +229,6 @@ impl AudioState {
             },
             Err(err) => {
                 eprintln!("[playback] 无法播放 {}：{err}", track.path);
-                self.sink = None;
             }
         }
     }
@@ -252,8 +258,8 @@ impl AudioState {
 
 fn open_track(track: &Track, offset_ms: u64) -> Result<Box<dyn Source<Item = i16> + Send>> {
     let file = File::open(&track.path)?;
-    let decoder = Decoder::new(BufReader::new(file))
-        .map_err(|e| Error::msg(format!("无法解码：{e}")))?;
+    let decoder =
+        Decoder::new(BufReader::new(file)).map_err(|e| Error::msg(format!("无法解码：{e}")))?;
     let start = track.start_ms + offset_ms;
     let mut source: Box<dyn Source<Item = i16> + Send> = Box::new(decoder.convert_samples());
     if start > 0 {

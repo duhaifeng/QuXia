@@ -8,6 +8,7 @@ use crate::scan::scan_root;
 use crate::tags::{folder_cover, read_tags, write_cover, write_lyrics_tag, write_tags};
 use crate::types::*;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub struct Library {
@@ -64,7 +65,11 @@ impl Library {
         Ok(count)
     }
 
-    pub fn apply_root_scan(&self, root_id: i64, tracks: &[crate::scan::ScannedTrack]) -> Result<()> {
+    pub fn apply_root_scan(
+        &self,
+        root_id: i64,
+        tracks: &[crate::scan::ScannedTrack],
+    ) -> Result<()> {
         self.db.replace_root_tracks(root_id, tracks)
     }
 
@@ -121,18 +126,17 @@ impl Library {
     }
 
     pub fn play_tracks(&self, ids: &[i64], start_id: Option<i64>) -> Result<PlayerSnapshot> {
-        let mut tracks = Vec::new();
-        for id in ids {
-            if let Some(track) = self.db.track(*id)? {
-                tracks.push(track);
-            }
-        }
+        let tracks = self.db.queue_tracks(ids)?;
         if tracks.is_empty() {
             return Err(Error::msg("没有可播放的曲目"));
         }
-        let index = start_id
-            .and_then(|id| tracks.iter().position(|t| t.id == id))
-            .unwrap_or(0);
+        let index = match start_id {
+            Some(id) => tracks
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| Error::msg("目标曲目已不在队列中"))?,
+            None => 0,
+        };
         self.player.play_tracks(tracks, index)?;
         self.player.snapshot()
     }
@@ -218,10 +222,36 @@ impl Library {
 
     pub fn apply_enrichment(
         &self,
-        mut track: Track,
+        snapshot: Track,
         found: crate::enrich::Enrichment,
         need_lyrics: bool,
     ) -> Result<Track> {
+        let mut track = self
+            .db
+            .track(snapshot.id)?
+            .ok_or_else(|| Error::msg("曲目已移除，取消补全"))?;
+        if track.path != snapshot.path || track.cue_index != snapshot.cue_index {
+            return Err(Error::msg("曲目已变更，取消补全"));
+        }
+        if track.cue_index.is_some() {
+            return Ok(track);
+        }
+
+        // 等待联网期间用户可能已在外部编辑，不能只依赖上一次扫描的索引。
+        let path = Path::new(&track.path);
+        let tags = read_tags(path)?;
+        if let Some(artist) = tags.artist.filter(|v| !v.trim().is_empty()) {
+            track.artist = artist;
+        }
+        if let Some(album) = tags.album.filter(|v| !v.trim().is_empty()) {
+            track.album = album;
+        }
+        track.has_cover |= tags.cover.is_some() || path.parent().and_then(folder_cover).is_some();
+        track.has_lyrics = track.has_lyrics
+            || tags.lyrics.is_some()
+            || sidecar_candidates(path).iter().any(|p| p.is_file())
+            || self.db.load_lyrics(track.id)?.is_some();
+
         let mut edit = TagEdit {
             title: None,
             artist: None,
@@ -253,7 +283,7 @@ impl Library {
                 track.has_cover = true;
             }
         }
-        if need_lyrics {
+        if need_lyrics && !track.has_lyrics {
             if let Some(lyrics) = found.lyrics {
                 self.store_lyrics(&track, &lyrics, &found.source)?;
                 track.has_lyrics = true;
@@ -368,7 +398,7 @@ impl Library {
     fn store_lyrics(&self, track: &Track, lyrics: &str, source: &str) -> Result<()> {
         let sidecar = Path::new(&track.path).with_extension("lrc");
         if track.cue_index.is_none() {
-            fs::write(&sidecar, lyrics)?;
+            fs::File::create_new(&sidecar)?.write_all(lyrics.as_bytes())?;
             let _ = write_lyrics_tag(Path::new(&track.path), lyrics);
         }
         self.db.save_lyrics(

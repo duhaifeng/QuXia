@@ -1,23 +1,32 @@
 # QuXia
 
-本地音乐播放器。界面接近 foobar：左侧曲库、中间歌曲表、底部播放条、右侧歌词。
+原生 Rust 本地音乐播放器。用 egui、eframe 和 Glow 绘制窗口，曲库表格只绘制可见行，不需要 Node.js、Tauri 或 WebKitGTK。
 
 ## 开发
 
-Linux 需要 WebKitGTK 4.1 开发包和 ALSA 头文件。然后：
+使用稳定版 Rust。Debian / Ubuntu 开发机需要 `build-essential pkg-config libasound2-dev`。桌面需可用的 OpenGL 驱动、中文字体（推荐 `fonts-noto-cjk`）以及系统文件选择器（`xdg-desktop-portal` 和对应桌面后端）。macOS 需 Xcode Command Line Tools。
 
 ```bash
-npm install
-npm run tauri dev
+cargo test --workspace --locked
+cargo run --release --locked
 ```
+
+## 使用
+
+点击左侧文件夹旁的加号导入音乐。单击选中，Ctrl / Command 或 Shift 多选；双击按当前筛选和排序播放。Ctrl / Command + F 搜索，空格暂停或继续。右键歌曲编辑标签、加入播放列表、移动或删除。播放条右侧的麦克风图标显示或隐藏歌词；窗口宽度不足 1000 逻辑像素时自动收起。
+
+沿用旧版曲库目录（Linux `~/.local/share/quxia`，macOS `~/Library/Application Support/QuXia`）。首次使用前关闭旧进程并备份 `library.sqlite`，勿同时运行两版。自动补全会联网并写回音频标签及歌词，可在左下角关闭。
+
+若要用副本测试，先将索引复制到单独目录，然后指定 `QUXIA_DATA_DIR=/path/to/copy QUXIA_READ_ONLY=1 cargo run --release --locked`。该模式关闭文件操作、监视和联网补全，但仍会初始化副本索引并保存本次设置。
 
 ## 打包
 
 ```bash
-npm run tauri build
+bash packaging/linux.sh  # Linux，需 dpkg-dev
+bash packaging/macos.sh  # macOS，生成本机架构的 app 和 dmg
 ```
 
-Linux 产物在 `src-tauri/target/release/bundle/deb/`。macOS 需在 Mac 上构建 `.app` / `.dmg`。
+产物在 `target/release/bundle/native/`。Debian 包名 `qu-xia`，命令 `quxia`，系统依赖由构建环境决定。macOS 脚本仅使用本机临时签名，不包含公证。
 
 ## 能力
 
