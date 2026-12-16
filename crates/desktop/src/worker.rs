@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod index;
 #[cfg(test)]
@@ -149,13 +149,19 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
     };
     index::start(inbox, shared.clone(), events.clone(), media.clone(), watch);
 
-    let mut poll = false;
+    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    let mut next_poll: Option<Instant> = None;
     loop {
-        let cmd = if poll {
-            match commands.recv_timeout(Duration::from_millis(250)) {
-                Ok(cmd) => Some(cmd),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let cmd = if let Some(deadline) = next_poll {
+            // 即使预览命令持续排队，到期也要优先同步曲末和歌词。
+            if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                match commands.recv_timeout(wait) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                None
             }
         } else {
             let Ok(cmd) = commands.recv() else { break };
@@ -172,7 +178,7 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
         let lib = &session.library;
         let restart = matches!(cmd, Some(Cmd::Play(..) | Cmd::Prev | Cmd::Next));
         let explicit_play = matches!(cmd, Some(Cmd::Play(..)));
-        let output_change = matches!(cmd, Some(Cmd::Audio { .. } | Cmd::Toggle));
+        let check_output = matches!(cmd, None | Some(Cmd::Toggle));
         let tick = cmd.is_none();
         let result = match cmd {
             None => lib.player_snapshot(),
@@ -197,7 +203,9 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
                 settings,
                 save: false,
             }) => {
-                if let Err(err) = lib.apply_audio(settings) {
+                let mut preview = session.settings.audio.clone();
+                preview.effects = settings.effects;
+                if let Err(err) = lib.apply_audio(preview) {
                     events.send(Event::Error(err.to_string()));
                 }
                 continue;
@@ -208,17 +216,23 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             }) => {
                 let mut next = session.settings.clone();
                 next.audio = settings;
-                if let Err(err) = lib.save_settings(&next) {
-                    let _ = lib.apply_audio(session.settings.audio.clone());
+                let applied = lib.apply_audio(next.audio.clone()).and_then(|_| {
+                    lib.save_settings(&next).map_err(|err| {
+                        match lib.apply_audio(session.settings.audio.clone()) {
+                            Ok(()) => err,
+                            Err(rollback) => {
+                                Error::msg(format!("{err}；恢复播放设置失败：{rollback}"))
+                            }
+                        }
+                    })
+                });
+                if let Err(err) = applied {
                     events.send(Event::Settings(session.settings.clone()));
                     events.send(Event::Error(err.to_string()));
-                    continue;
+                } else {
+                    session.settings = next;
                 }
-                let result = lib
-                    .apply_audio(next.audio.clone())
-                    .and_then(|_| lib.player_snapshot());
-                session.settings = next;
-                result
+                session.library.player_snapshot()
             }
             Some(Cmd::Settings(mut settings)) => {
                 settings.auto_enrich &= !readonly;
@@ -252,15 +266,15 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             Ok(snapshot) => snapshot,
             Err(err) => {
                 events.send(Event::Error(err.to_string()));
-                poll = !tick;
+                next_poll = (!tick).then(|| Instant::now() + POLL_INTERVAL);
                 continue;
             }
         };
         let id = snapshot.track_id;
         let changed = restart || id != session.now.id;
         let playing = snapshot.playing;
-        let failed_output = output_change && id.is_some() && snapshot.audio.is_none();
-        poll = playing;
+        let failed_output = check_output && id.is_some() && snapshot.audio.is_none();
+        next_poll = playing.then(|| Instant::now() + POLL_INTERVAL);
         events.send(Event::Player(snapshot));
         if !playing && (explicit_play || failed_output || (changed && id.is_some())) {
             events.send(Event::Error(

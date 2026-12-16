@@ -1,9 +1,10 @@
 use crate::effects::{Effects, Processor};
 use crate::error::{Error, Result};
 use crate::types::{AudioInfo, AudioSettings, PlayerSnapshot, Track};
-use rodio::{mixer::Mixer, Decoder, Sink, Source};
+use rodio::{Decoder, Sink, Source};
 use std::collections::HashSet;
 use std::fs::File;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,7 +26,7 @@ pub(crate) enum Command {
     Prev,
     Seek(u64),
     Volume(f32),
-    Audio(AudioSettings),
+    Audio(AudioSettings, Sender<Result<()>>),
     Snapshot(Sender<PlayerSnapshot>),
 }
 
@@ -74,6 +75,13 @@ impl Player {
         self.send(Command::Volume(volume.clamp(0.0, 1.0)))
     }
 
+    pub(crate) fn apply_audio(&self, settings: AudioSettings) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Audio(settings, tx))?;
+        // 只有音频线程确认切换结果后才能保存；超时返回可能与迟到的成功切换冲突。
+        rx.recv().map_err(|e| Error::msg(e.to_string()))?
+    }
+
     pub fn snapshot(&self) -> Result<PlayerSnapshot> {
         let (tx, rx) = mpsc::channel();
         self.tx
@@ -99,7 +107,7 @@ fn audio_thread(rx: Receiver<Command>) {
     }
 }
 
-type Connector = dyn FnMut(&AudioSettings, &mut AudioInfo) -> Result<Mixer>;
+type Connector = dyn FnMut(&AudioSettings, &mut AudioInfo) -> Result<output::Connection>;
 type Controls = Arc<Mutex<Option<(Effects, f32)>>>;
 
 struct AudioState {
@@ -107,6 +115,7 @@ struct AudioState {
     settings: AudioSettings,
     info: Option<(i64, AudioInfo)>,
     controls: Controls,
+    output_failed: Arc<AtomicBool>,
     sink: Option<Sink>,
     queue: Vec<Track>,
     index: Option<usize>,
@@ -115,12 +124,15 @@ struct AudioState {
 }
 
 impl AudioState {
-    fn new(connect: impl FnMut(&AudioSettings, &mut AudioInfo) -> Result<Mixer> + 'static) -> Self {
+    fn new(
+        connect: impl FnMut(&AudioSettings, &mut AudioInfo) -> Result<output::Connection> + 'static,
+    ) -> Self {
         Self {
             connect: Box::new(connect),
             settings: AudioSettings::default(),
             info: None,
             controls: Controls::default(),
+            output_failed: Arc::default(),
             sink: None,
             queue: Vec::new(),
             index: None,
@@ -200,16 +212,8 @@ impl AudioState {
                 self.volume = volume;
                 *self.controls.lock().unwrap() = Some((self.settings.effects, volume));
             }
-            Command::Audio(settings) => {
-                let reopen =
-                    self.settings.device != settings.device || self.settings.rate != settings.rate;
-                self.settings = settings;
-                if reopen && self.index.is_some() {
-                    let paused = self.sink.as_ref().is_some_and(Sink::is_paused);
-                    self.start_current(self.position_ms(), paused);
-                } else {
-                    *self.controls.lock().unwrap() = Some((self.settings.effects, self.volume));
-                }
+            Command::Audio(settings, reply) => {
+                let _ = reply.send(self.apply_audio(settings));
             }
             Command::Snapshot(tx) => {
                 // 命令会重置 recv_timeout，不能等到下一次超时才处理曲末。
@@ -217,6 +221,35 @@ impl AudioState {
                 let _ = tx.send(self.snapshot());
             }
         }
+    }
+
+    fn apply_audio(&mut self, settings: AudioSettings) -> Result<()> {
+        self.tick();
+        let previous = std::mem::replace(&mut self.settings, settings);
+        let reopen = self.settings.device != previous.device || self.settings.rate != previous.rate;
+        if let Some(track) = self
+            .index
+            .filter(|_| reopen)
+            .and_then(|i| self.queue.get(i))
+            .cloned()
+        {
+            let paused = self.sink.as_ref().is_some_and(Sink::is_paused);
+            self.started_at_ms = self.position_ms();
+            self.sink = None;
+            if let Err(err) = self.connect_track(&track, paused) {
+                self.settings = previous;
+                // 独占式后端必须先释放原流，失败时从同一位置重建。
+                return match self.connect_track(&track, paused) {
+                    Ok(()) => Err(Error::msg(format!("切换输出失败，已恢复原输出：{err}"))),
+                    Err(recovery) => Err(Error::msg(format!(
+                        "切换输出失败：{err}；原输出也不可用：{recovery}"
+                    ))),
+                };
+            }
+        } else {
+            *self.controls.lock().unwrap() = Some((self.settings.effects, self.volume));
+        }
+        Ok(())
     }
 
     fn tick(&mut self) {
@@ -227,6 +260,10 @@ impl AudioState {
             .unwrap_or(false);
         if finished && self.index.is_some() {
             self.skip(1);
+        } else if self.output_failed.load(Ordering::Acquire) {
+            if let Some(sink) = &self.sink {
+                self.start_current(self.position_ms(), sink.is_paused());
+            }
         }
     }
 
@@ -267,7 +304,8 @@ impl AudioState {
             .map_or_else(|| output::source_info(&track.path), |(_, info)| info);
         info.source_rate = source.rate;
         info.source_channels = source.channels;
-        let mixer = (self.connect)(&self.settings, &mut info)?;
+        let (mixer, failed) = (self.connect)(&self.settings, &mut info)?;
+        self.output_failed = failed;
         let source = source.at_rate(info.output_rate)?;
         self.controls = Controls::default();
         let source = source.processed(self.settings.effects, self.volume, self.controls.clone());
@@ -418,9 +456,9 @@ mod tests {
     use super::*;
     use crate::{db::Database, scan::scan_file, TrackQuery};
 
-    fn idle(settings: &AudioSettings, info: &mut AudioInfo) -> Result<Mixer> {
+    fn idle(settings: &AudioSettings, info: &mut AudioInfo) -> Result<output::Connection> {
         info.output_rate = settings.rate.unwrap_or(info.source_rate);
-        Ok(rodio::mixer::mixer(2, info.output_rate).0)
+        Ok((rodio::mixer::mixer(2, info.output_rate).0, Arc::default()))
     }
 
     #[test]
@@ -433,7 +471,7 @@ mod tests {
         let (mixer, mut out) = rodio::mixer::mixer(2, 44100);
         let mut state = AudioState::new(move |_, info| {
             info.output_rate = 44100;
-            Ok(mixer.clone())
+            Ok((mixer.clone(), Arc::default()))
         });
         state.handle(Command::Play {
             tracks: vec![long_track(&path, 1)],
@@ -459,14 +497,26 @@ mod tests {
         let first = state.snapshot().audio.unwrap();
         eprintln!("自动输出：{first:?}");
         state.handle(Command::Pause);
-        state.handle(Command::Audio(AudioSettings {
-            device: Some("QuXia missing device for test".into()),
-            rate: Some(48000),
-            effects: Effects {
-                enabled: true,
-                ..Default::default()
-            },
-        }));
+        // 模拟设备错误回调，验证同规格请求也不会复用失效的真实流。
+        let disconnected = state.output_failed.clone();
+        disconnected.store(true, Ordering::Release);
+        state.tick();
+        assert!(!Arc::ptr_eq(&disconnected, &state.output_failed));
+        assert!(!state.snapshot().playing);
+        assert_eq!(
+            state.snapshot().audio.unwrap().output_rate,
+            first.output_rate
+        );
+        state
+            .apply_audio(AudioSettings {
+                device: Some("QuXia missing device for test".into()),
+                rate: Some(48000),
+                effects: Effects {
+                    enabled: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
         let fixed = state.snapshot().audio.unwrap();
         eprintln!("设备回退：{fixed:?}");
         assert!(fixed.fallback);
@@ -493,6 +543,92 @@ mod tests {
         settings.audio.effects.bands[2] = -4.;
         db.save_settings(&settings).unwrap();
         assert_eq!(db.settings().unwrap().audio, settings.audio);
+    }
+
+    #[test]
+    fn interrupted_settings_write_does_not_persist_the_new_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        let db = Database::open(&path).unwrap();
+        let mut settings = db.settings().unwrap();
+        db.save_settings(&settings).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_write BEFORE UPDATE ON settings WHEN NEW.key = 'lyrics_width'
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+            )
+            .unwrap();
+        settings.audio.device = Some("USB".into());
+        assert!(db.save_settings(&settings).is_err());
+        assert_eq!(db.settings().unwrap().audio.device, None);
+    }
+
+    #[test]
+    fn device_errors_only_reopen_the_affected_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reconnect.wav");
+        write_long_wav(&path, 1);
+        let mut state = AudioState::new(idle);
+        state.handle(Command::Play {
+            tracks: vec![long_track(&path, 1)],
+            index: 0,
+        });
+        state.handle(Command::Seek(400));
+        let previous = state.output_failed.clone();
+        previous.store(true, Ordering::Release);
+        state.tick();
+        let current = state.output_failed.clone();
+        assert!(!Arc::ptr_eq(&current, &previous));
+        assert_eq!(state.snapshot().position_ms, 400);
+        assert!(state.snapshot().playing);
+        previous.store(true, Ordering::Release);
+        state.tick();
+        assert!(Arc::ptr_eq(&current, &state.output_failed));
+    }
+
+    #[test]
+    fn failed_device_change_restores_output_position_and_pause_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("switch.wav");
+        write_long_wav(&path, 1);
+        for paused in [false, true] {
+            let mut state = AudioState::new(|settings, info| {
+                if settings.device.is_some() {
+                    return Err(Error::msg("设备已断开"));
+                }
+                idle(settings, info)
+            });
+            state.handle(Command::Play {
+                tracks: vec![long_track(&path, 1)],
+                index: 0,
+            });
+            state.handle(Command::Seek(325));
+            if paused {
+                state.handle(Command::Pause);
+            }
+            let requested = AudioSettings {
+                device: Some("USB".into()),
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::channel();
+            state.handle(Command::Audio(requested, tx));
+            assert!(rx.recv().unwrap().is_err());
+            assert_eq!(state.settings.device, None);
+            let snapshot = state.snapshot();
+            assert_eq!(snapshot.position_ms, 325);
+            assert_eq!(snapshot.playing, !paused);
+            assert_eq!(snapshot.audio.unwrap().output_rate, 44100);
+        }
+    }
+
+    #[test]
+    fn ongoing_audio_updates_do_not_stall_at_track_end() {
+        let mut state = queued();
+        state.index = Some(3);
+        state.sink = Some(Sink::new().0);
+        state.apply_audio(AudioSettings::default()).unwrap();
+        assert_eq!(state.snapshot().track_id, None);
     }
 
     #[test]
@@ -544,14 +680,14 @@ mod tests {
             rate: Some(48000),
             ..Default::default()
         };
-        state.handle(Command::Audio(settings.clone()));
+        state.apply_audio(settings.clone()).unwrap();
         let snapshot = state.snapshot();
         assert!(!snapshot.playing);
         assert_eq!(snapshot.position_ms, 250);
         assert_eq!(snapshot.audio.unwrap().output_rate, 48000);
         let controls = state.controls.clone();
         settings.effects.enabled = true;
-        state.handle(Command::Audio(settings));
+        state.apply_audio(settings).unwrap();
         assert!(Arc::ptr_eq(&controls, &state.controls));
         assert!(controls.lock().unwrap().unwrap().0.enabled);
         state.handle(Command::Stop);

@@ -1,4 +1,4 @@
-use super::{AudioInfo, AudioSettings, Error, Mixer, Result};
+use super::{AudioInfo, AudioSettings, Error, Result};
 use lofty::{
     config::ParseOptions,
     file::{AudioFile, FileType, TaggedFileExt},
@@ -7,9 +7,14 @@ use lofty::{
 };
 use rodio::{
     cpal::{self, traits::HostTrait},
+    mixer::Mixer,
     Device, DeviceTrait, OutputStream, OutputStreamBuilder,
 };
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 pub fn output_devices() -> Result<Vec<String>> {
     let devices = cpal::default_host()
@@ -61,30 +66,49 @@ struct Output {
     requested_rate: u32,
     name: String,
     stream: OutputStream,
+    failed: Arc<AtomicBool>,
 }
 
-fn open(device: Device, rate: u32) -> Result<(String, OutputStream)> {
+pub(super) type Connection = (Mixer, Arc<AtomicBool>);
+
+fn open(device: Device, rate: u32, settings: &AudioSettings) -> Result<Output> {
     let name = device.name().unwrap_or_else(|_| "默认设备".into());
+    // 每条流单独持有失效标记，旧流的迟到回调不能中断新设备。
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
+    let report = move |_: cpal::StreamError| flag.store(true, Ordering::Release);
     let builder =
         OutputStreamBuilder::from_device(device.clone()).map_err(|e| Error::msg(e.to_string()))?;
     let mut stream = builder
         .with_sample_rate(rate)
+        .with_error_callback(report.clone())
         .open_stream()
-        .or_else(|_| OutputStreamBuilder::from_device(device)?.open_stream_or_fallback())
+        .or_else(|_| {
+            OutputStreamBuilder::from_device(device)?
+                .with_error_callback(report)
+                .open_stream_or_fallback()
+        })
         .map_err(|e| Error::msg(e.to_string()))?;
     stream.log_on_drop(false);
-    Ok((name, stream))
+    Ok(Output {
+        requested_device: settings.device.clone(),
+        requested_rate: rate,
+        name,
+        stream,
+        failed,
+    })
 }
 
-// 仅在设备或目标采样率改变时重开流；实际协商结果决定是否启用 Sinc。
-pub(super) fn connector() -> impl FnMut(&AudioSettings, &mut AudioInfo) -> Result<Mixer> {
+// 流出错后即使目标设备和采样率不变也必须重开。
+pub(super) fn connector() -> impl FnMut(&AudioSettings, &mut AudioInfo) -> Result<Connection> {
     let mut active: Option<Output> = None;
     move |settings, info| {
         let rate = settings.rate.unwrap_or(info.source_rate);
-        if active
-            .as_ref()
-            .is_none_or(|out| out.requested_device != settings.device || out.requested_rate != rate)
-        {
+        if active.as_ref().is_none_or(|out| {
+            out.failed.load(Ordering::Acquire)
+                || out.requested_device != settings.device
+                || out.requested_rate != rate
+        }) {
             // 部分 ALSA 设备不允许同时打开两次。
             drop(active.take());
             let host = cpal::default_host();
@@ -93,19 +117,14 @@ pub(super) fn connector() -> impl FnMut(&AudioSettings, &mut AudioInfo) -> Resul
                     .ok()?
                     .find(|d| d.name().ok().as_deref() == Some(name))
             });
-            let (name, stream) = match selected.and_then(|d| open(d, rate).ok()) {
+            active = Some(match selected.and_then(|d| open(d, rate, settings).ok()) {
                 Some(output) => output,
                 None => open(
                     host.default_output_device()
                         .ok_or_else(|| Error::msg("没有默认输出设备"))?,
                     rate,
+                    settings,
                 )?,
-            };
-            active = Some(Output {
-                requested_device: settings.device.clone(),
-                requested_rate: rate,
-                name,
-                stream,
             });
         }
         let output = active.as_ref().unwrap();
@@ -116,6 +135,6 @@ pub(super) fn connector() -> impl FnMut(&AudioSettings, &mut AudioInfo) -> Resul
         info.output_format = config.sample_format().to_string().to_ascii_uppercase();
         info.fallback =
             rate != info.output_rate || settings.device.as_ref().is_some_and(|d| *d != output.name);
-        Ok(output.stream.mixer().clone())
+        Ok((output.stream.mixer().clone(), output.failed.clone()))
     }
 }

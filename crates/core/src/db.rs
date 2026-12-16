@@ -572,13 +572,15 @@ impl Database {
             ("sidebar_width", settings.sidebar_width.to_string()),
             ("lyrics_width", settings.lyrics_width.to_string()),
         ];
+        let tx = self.conn.unchecked_transaction()?;
         for (key, value) in pairs {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 params![key, value],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 }

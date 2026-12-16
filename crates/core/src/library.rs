@@ -24,7 +24,7 @@ impl Library {
         let player = Player::start()?;
         let settings = db.settings()?;
         player.set_volume(settings.volume)?;
-        player.send(Command::Audio(settings.audio))?;
+        player.apply_audio(settings.audio)?;
         Ok(Self {
             db,
             data_dir,
@@ -391,7 +391,7 @@ impl Library {
     }
 
     pub fn apply_audio(&self, settings: AudioSettings) -> Result<()> {
-        self.player.send(Command::Audio(settings))
+        self.player.apply_audio(settings)
     }
 
     pub fn data_dir(&self) -> &Path {
