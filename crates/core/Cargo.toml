@@ -1,0 +1,22 @@
+[package]
+name = "quxia-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "QuXia library, tags, CUE, lyrics, and playback core"
+
+[dependencies]
+base64 = "0.22"
+lofty = "0.22"
+notify = "7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+unicode-normalization = "0.1"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

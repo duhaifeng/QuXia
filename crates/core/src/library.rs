@@ -1,0 +1,410 @@
+use crate::db::Database;
+use crate::enrich::{self, TrackFacts};
+use crate::error::{Error, Result};
+use crate::files;
+use crate::lyrics::{parse_lrc, sidecar_candidates};
+use crate::playback::Player;
+use crate::scan::scan_root;
+use crate::tags::{folder_cover, read_tags, write_cover, write_lyrics_tag, write_tags};
+use crate::types::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub struct Library {
+    db: Database,
+    data_dir: PathBuf,
+    player: Player,
+}
+
+impl Library {
+    pub fn open(data_dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&data_dir)?;
+        let db = Database::open(&data_dir.join("library.sqlite"))?;
+        let player = Player::start()?;
+        let settings = db.settings()?;
+        player.set_volume(settings.volume)?;
+        Ok(Self {
+            db,
+            data_dir,
+            player,
+        })
+    }
+
+    pub fn default_data_dir() -> PathBuf {
+        if cfg!(target_os = "macos") {
+            dirs_fallback("Library/Application Support/QuXia")
+        } else {
+            dirs_fallback(".local/share/quxia")
+        }
+    }
+
+    pub fn add_root(&self, path: &str) -> Result<LibraryRoot> {
+        let root = self.db.add_root(path)?;
+        self.rescan_root(root.id)?;
+        Ok(root)
+    }
+
+    pub fn remove_root(&self, root_id: i64) -> Result<()> {
+        self.db.remove_root(root_id)
+    }
+
+    pub fn roots(&self) -> Result<Vec<LibraryRoot>> {
+        self.db.roots()
+    }
+
+    pub fn rescan_root(&self, root_id: i64) -> Result<usize> {
+        let roots = self.db.roots()?;
+        let root = roots
+            .into_iter()
+            .find(|r| r.id == root_id)
+            .ok_or_else(|| Error::msg("找不到曲库目录"))?;
+        let tracks = scan_root(Path::new(&root.path))?;
+        let count = tracks.len();
+        self.apply_root_scan(root_id, &tracks)?;
+        Ok(count)
+    }
+
+    pub fn apply_root_scan(&self, root_id: i64, tracks: &[crate::scan::ScannedTrack]) -> Result<()> {
+        self.db.replace_root_tracks(root_id, tracks)
+    }
+
+    pub fn track(&self, track_id: i64) -> Result<Option<Track>> {
+        self.db.track(track_id)
+    }
+
+    pub fn rescan_all(&self) -> Result<usize> {
+        let mut total = 0;
+        for root in self.db.roots()? {
+            total += self.rescan_root(root.id)?;
+        }
+        Ok(total)
+    }
+
+    pub fn query_tracks(&self, query: &TrackQuery) -> Result<Vec<Track>> {
+        self.db.query_tracks(query)
+    }
+
+    pub fn albums(&self) -> Result<Vec<NamedCount>> {
+        self.db.albums()
+    }
+
+    pub fn artists(&self) -> Result<Vec<NamedCount>> {
+        self.db.artists()
+    }
+
+    pub fn folder_tree(&self) -> Result<Vec<FolderNode>> {
+        self.db.folder_tree()
+    }
+
+    pub fn playlists(&self) -> Result<Vec<Playlist>> {
+        self.db.playlists()
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<Playlist> {
+        self.db.create_playlist(name)
+    }
+
+    pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
+        self.db.rename_playlist(id, name)
+    }
+
+    pub fn delete_playlist(&self, id: i64) -> Result<()> {
+        self.db.delete_playlist(id)
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: i64, track_ids: &[i64]) -> Result<()> {
+        self.db.add_to_playlist(playlist_id, track_ids)
+    }
+
+    pub fn remove_from_playlist(&self, playlist_id: i64, track_ids: &[i64]) -> Result<()> {
+        self.db.remove_from_playlist(playlist_id, track_ids)
+    }
+
+    pub fn play_tracks(&self, ids: &[i64], start_id: Option<i64>) -> Result<PlayerSnapshot> {
+        let mut tracks = Vec::new();
+        for id in ids {
+            if let Some(track) = self.db.track(*id)? {
+                tracks.push(track);
+            }
+        }
+        if tracks.is_empty() {
+            return Err(Error::msg("没有可播放的曲目"));
+        }
+        let index = start_id
+            .and_then(|id| tracks.iter().position(|t| t.id == id))
+            .unwrap_or(0);
+        self.player.play_tracks(tracks, index)?;
+        self.player.snapshot()
+    }
+
+    pub fn toggle_playback(&self) -> Result<PlayerSnapshot> {
+        self.player.toggle()?;
+        self.player.snapshot()
+    }
+
+    pub fn next_track(&self) -> Result<PlayerSnapshot> {
+        self.player.next()?;
+        self.player.snapshot()
+    }
+
+    pub fn prev_track(&self) -> Result<PlayerSnapshot> {
+        self.player.prev()?;
+        self.player.snapshot()
+    }
+
+    pub fn seek(&self, position_ms: u64) -> Result<PlayerSnapshot> {
+        self.player.seek(position_ms)?;
+        self.player.snapshot()
+    }
+
+    pub fn set_volume(&self, volume: f32) -> Result<PlayerSnapshot> {
+        self.player.set_volume(volume)?;
+        let mut settings = self.db.settings()?;
+        settings.volume = volume;
+        self.db.save_settings(&settings)?;
+        self.player.snapshot()
+    }
+
+    pub fn player_snapshot(&self) -> Result<PlayerSnapshot> {
+        self.player.snapshot()
+    }
+
+    pub fn lyrics_for(&self, track_id: i64) -> Result<LyricsPayload> {
+        let track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        if let Some(payload) = self.local_lyrics(&track)? {
+            return Ok(payload);
+        }
+        if let Some((source, content)) = self.db.load_lyrics(track_id)? {
+            return Ok(payload_from_text(&source, &content));
+        }
+        Ok(LyricsPayload {
+            source: "none".into(),
+            lines: Vec::new(),
+            plain: String::new(),
+        })
+    }
+
+    pub fn enrich_facts(track: &Track) -> TrackFacts {
+        facts_of(track)
+    }
+
+    pub fn enrich_needs(track: &Track) -> (bool, bool) {
+        if track.cue_index.is_some() {
+            return (false, false);
+        }
+        let need_lyrics = !track.has_lyrics;
+        let need_meta = track.artist.trim().is_empty()
+            || track.album.trim().is_empty()
+            || !track.has_cover
+            || track.title.trim().is_empty();
+        (need_lyrics, need_meta)
+    }
+
+    pub fn enrich_track(&self, track_id: i64) -> Result<Track> {
+        let track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        let (need_lyrics, need_meta) = Self::enrich_needs(&track);
+        if !need_lyrics && !need_meta {
+            return Ok(track);
+        }
+        let found = enrich::lookup(&facts_of(&track), need_lyrics, need_meta)?;
+        self.apply_enrichment(track, found, need_lyrics)
+    }
+
+    pub fn apply_enrichment(
+        &self,
+        mut track: Track,
+        found: crate::enrich::Enrichment,
+        need_lyrics: bool,
+    ) -> Result<Track> {
+        let mut edit = TagEdit {
+            title: None,
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+        };
+        if track.artist.trim().is_empty() {
+            if let Some(artist) = found.artist.clone() {
+                edit.artist = Some(artist.clone());
+                track.artist = artist;
+            }
+        }
+        if track.album.trim().is_empty() {
+            if let Some(album) = found.album.clone() {
+                edit.album = Some(album.clone());
+                track.album = album;
+            }
+        }
+        if edit.artist.is_some() || edit.album.is_some() {
+            write_tags(Path::new(&track.path), &edit)?;
+        }
+        if !track.has_cover {
+            if let Some(cover) = found.cover {
+                write_cover(Path::new(&track.path), &cover)?;
+                track.has_cover = true;
+            }
+        }
+        if need_lyrics {
+            if let Some(lyrics) = found.lyrics {
+                self.store_lyrics(&track, &lyrics, &found.source)?;
+                track.has_lyrics = true;
+            }
+        }
+        self.db.update_track_meta(&track)?;
+        Ok(track)
+    }
+
+    pub fn cover_bytes(&self, track_id: i64) -> Result<Option<Vec<u8>>> {
+        let track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        if let Some(bytes) = folder_cover(Path::new(&track.folder)) {
+            return Ok(Some(bytes));
+        }
+        Ok(read_tags(Path::new(&track.path)).ok().and_then(|t| t.cover))
+    }
+
+    pub fn update_tags(&self, track_id: i64, edit: TagEdit) -> Result<Track> {
+        let mut track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        files::apply_tags(&track, &edit)?;
+        if let Some(title) = edit.title {
+            track.title = title;
+        }
+        if let Some(artist) = edit.artist {
+            track.artist = artist;
+        }
+        if let Some(album) = edit.album {
+            track.album = album;
+        }
+        if let Some(album_artist) = edit.album_artist {
+            track.album_artist = album_artist;
+        }
+        track.track_number = edit.track_number.or(track.track_number);
+        track.disc_number = edit.disc_number.or(track.disc_number);
+        track.year = edit.year.or(track.year);
+        if let Some(genre) = edit.genre {
+            track.genre = genre;
+        }
+        self.db.update_track_meta(&track)?;
+        Ok(track)
+    }
+
+    pub fn rename_track(&self, track_id: i64, new_name: Option<String>) -> Result<Track> {
+        let mut track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        let name = new_name.unwrap_or_else(|| files::suggested_file_name(&track));
+        let dest = files::rename_track(&track, &name)?;
+        track.path = dest.to_string_lossy().to_string();
+        files::refresh_track_from_disk(&mut track)?;
+        self.db.update_track_meta(&track)?;
+        Ok(track)
+    }
+
+    pub fn move_track(&self, track_id: i64, dest_dir: &str) -> Result<Track> {
+        let mut track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        let dest = files::move_track(&track, Path::new(dest_dir))?;
+        track.path = dest.to_string_lossy().to_string();
+        files::refresh_track_from_disk(&mut track)?;
+        self.db.update_track_meta(&track)?;
+        Ok(track)
+    }
+
+    pub fn delete_tracks(&self, ids: &[i64], delete_files: bool) -> Result<()> {
+        if delete_files {
+            for id in ids {
+                if let Some(track) = self.db.track(*id)? {
+                    files::delete_track_file(&track)?;
+                }
+            }
+        }
+        self.db.delete_tracks(ids)
+    }
+
+    pub fn settings(&self) -> Result<Settings> {
+        self.db.settings()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        self.db.save_settings(settings)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn local_lyrics(&self, track: &Track) -> Result<Option<LyricsPayload>> {
+        for path in sidecar_candidates(Path::new(&track.path)) {
+            if path.is_file() {
+                let text = fs::read_to_string(&path)?;
+                return Ok(Some(payload_from_text("sidecar", &text)));
+            }
+        }
+        if let Ok(tags) = read_tags(Path::new(&track.path)) {
+            if let Some(text) = tags.lyrics {
+                return Ok(Some(payload_from_text("embedded", &text)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn store_lyrics(&self, track: &Track, lyrics: &str, source: &str) -> Result<()> {
+        let sidecar = Path::new(&track.path).with_extension("lrc");
+        if track.cue_index.is_none() {
+            fs::write(&sidecar, lyrics)?;
+            let _ = write_lyrics_tag(Path::new(&track.path), lyrics);
+        }
+        self.db.save_lyrics(
+            track.id,
+            &LyricsPayload {
+                source: source.to_string(),
+                lines: parse_lrc(lyrics),
+                plain: lyrics.to_string(),
+            },
+        )
+    }
+}
+
+fn facts_of(track: &Track) -> TrackFacts {
+    TrackFacts {
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: if track.album.trim().is_empty() {
+            None
+        } else {
+            Some(track.album.clone())
+        },
+        duration_ms: Some(track.duration_ms),
+    }
+}
+
+fn payload_from_text(source: &str, text: &str) -> LyricsPayload {
+    let lines = parse_lrc(text);
+    LyricsPayload {
+        source: source.to_string(),
+        lines,
+        plain: text.to_string(),
+    }
+}
+
+fn dirs_fallback(suffix: &str) -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(suffix)
+}
