@@ -78,6 +78,28 @@ pub struct LyricsPayload {
     pub plain: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub device: Option<String>,
+    pub rate: Option<u32>,
+    pub effects: crate::effects::Effects,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudioInfo {
+    pub format: String,
+    pub bit_depth: Option<u8>,
+    pub bitrate: Option<u32>,
+    pub source_rate: u32,
+    pub source_channels: u16,
+    pub device: String,
+    pub output_rate: u32,
+    pub output_channels: u16,
+    pub output_format: String,
+    pub fallback: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub track_id: Option<i64>,
@@ -87,6 +109,8 @@ pub struct PlayerSnapshot {
     pub volume: f32,
     pub queue: Vec<i64>,
     pub queue_index: Option<usize>,
+    #[serde(default)]
+    pub audio: Option<AudioInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +145,8 @@ pub struct Settings {
     pub volume: f32,
     pub sidebar_width: f32,
     pub lyrics_width: f32,
+    #[serde(default)]
+    pub audio: AudioSettings,
 }
 
 impl Default for Settings {
@@ -131,6 +157,7 @@ impl Default for Settings {
             volume: 0.85,
             sidebar_width: 208.,
             lyrics_width: 281.,
+            audio: AudioSettings::default(),
         }
     }
 }

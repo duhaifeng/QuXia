@@ -1,5 +1,6 @@
 pub mod cue;
 pub mod db;
+pub mod effects;
 pub mod encoding;
 pub mod enrich;
 pub mod error;

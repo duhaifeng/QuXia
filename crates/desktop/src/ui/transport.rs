@@ -109,6 +109,7 @@ impl PlayerApp {
             12.,
             SUB,
         );
+        self.audio_button(ui, rect(w - 203., y + 5., 150., 22.));
         let volume = self.player.volume;
         if icon(
             ui,

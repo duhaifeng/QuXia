@@ -1,12 +1,17 @@
+use crate::effects::{Effects, Processor};
 use crate::error::{Error, Result};
-use crate::types::{PlayerSnapshot, Track};
-use rodio::{Decoder, OutputStream, Sink, Source};
+use crate::types::{AudioInfo, AudioSettings, PlayerSnapshot, Track};
+use rodio::{mixer::Mixer, Decoder, Sink, Source};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::BufReader;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+mod output;
+mod resample;
+pub use output::output_devices;
 
 pub(crate) enum Command {
     Play { tracks: Vec<Track>, index: usize },
@@ -20,6 +25,7 @@ pub(crate) enum Command {
     Prev,
     Seek(u64),
     Volume(f32),
+    Audio(AudioSettings),
     Snapshot(Sender<PlayerSnapshot>),
 }
 
@@ -83,12 +89,7 @@ impl Player {
 }
 
 fn audio_thread(rx: Receiver<Command>) {
-    let Ok((_stream, handle)) = OutputStream::try_default() else {
-        eprintln!("[playback] 无法打开音频输出");
-        drain_until_closed(rx);
-        return;
-    };
-    let mut state = AudioState::new(move || Sink::try_new(&handle));
+    let mut state = AudioState::new(output::connector());
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(command) => state.handle(command),
@@ -98,24 +99,14 @@ fn audio_thread(rx: Receiver<Command>) {
     }
 }
 
-fn drain_until_closed(rx: Receiver<Command>) {
-    while let Ok(command) = rx.recv() {
-        if let Command::Snapshot(tx) = command {
-            let _ = tx.send(PlayerSnapshot {
-                track_id: None,
-                playing: false,
-                position_ms: 0,
-                duration_ms: 0,
-                volume: 0.85,
-                queue: Vec::new(),
-                queue_index: None,
-            });
-        }
-    }
-}
+type Connector = dyn FnMut(&AudioSettings, &mut AudioInfo) -> Result<Mixer>;
+type Controls = Arc<Mutex<Option<(Effects, f32)>>>;
 
 struct AudioState {
-    make_sink: Box<dyn Fn() -> std::result::Result<Sink, rodio::PlayError>>,
+    connect: Box<Connector>,
+    settings: AudioSettings,
+    info: Option<(i64, AudioInfo)>,
+    controls: Controls,
     sink: Option<Sink>,
     queue: Vec<Track>,
     index: Option<usize>,
@@ -124,9 +115,12 @@ struct AudioState {
 }
 
 impl AudioState {
-    fn new(make_sink: impl Fn() -> std::result::Result<Sink, rodio::PlayError> + 'static) -> Self {
+    fn new(connect: impl FnMut(&AudioSettings, &mut AudioInfo) -> Result<Mixer> + 'static) -> Self {
         Self {
-            make_sink: Box::new(make_sink),
+            connect: Box::new(connect),
+            settings: AudioSettings::default(),
+            info: None,
+            controls: Controls::default(),
             sink: None,
             queue: Vec::new(),
             index: None,
@@ -139,6 +133,7 @@ impl AudioState {
         match command {
             Command::Play { tracks, index } => {
                 self.queue = tracks;
+                self.info = None;
                 self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
                 self.sink = None;
                 self.start_current(0, false);
@@ -177,6 +172,8 @@ impl AudioState {
                     } else {
                         sink.pause();
                     }
+                } else {
+                    self.start_current(self.started_at_ms, false);
                 }
             }
             Command::Pause => {
@@ -201,8 +198,17 @@ impl AudioState {
             }
             Command::Volume(volume) => {
                 self.volume = volume;
-                if let Some(sink) = &self.sink {
-                    sink.set_volume(volume);
+                *self.controls.lock().unwrap() = Some((self.settings.effects, volume));
+            }
+            Command::Audio(settings) => {
+                let reopen =
+                    self.settings.device != settings.device || self.settings.rate != settings.rate;
+                self.settings = settings;
+                if reopen && self.index.is_some() {
+                    let paused = self.sink.as_ref().is_some_and(Sink::is_paused);
+                    self.start_current(self.position_ms(), paused);
+                } else {
+                    *self.controls.lock().unwrap() = Some((self.settings.effects, self.volume));
                 }
             }
             Command::Snapshot(tx) => {
@@ -246,62 +252,165 @@ impl AudioState {
             return;
         };
         self.sink = None;
-        match open_track(&track, offset_ms) {
-            Ok(source) => match (self.make_sink)() {
-                Ok(sink) => {
-                    sink.set_volume(self.volume);
-                    // 新建的 sink 默认播放，在送入第一个采样之前恢复暂停状态。
-                    if paused {
-                        sink.pause();
-                    }
-                    sink.append(source);
-                    self.started_at_ms = offset_ms;
-                    self.sink = Some(sink);
-                }
-                Err(err) => eprintln!("[playback] 无法创建播放槽：{err}"),
-            },
-            Err(err) => {
-                eprintln!("[playback] 无法播放 {}：{err}", track.path);
-            }
+        self.started_at_ms = offset_ms;
+        if let Err(err) = self.connect_track(&track, paused) {
+            eprintln!("[playback] 无法播放 {}：{err}", track.path);
         }
+    }
+
+    fn connect_track(&mut self, track: &Track, paused: bool) -> Result<()> {
+        let source = open_track(track, self.started_at_ms)?;
+        let mut info = self
+            .info
+            .take()
+            .filter(|(id, _)| *id == track.id)
+            .map_or_else(|| output::source_info(&track.path), |(_, info)| info);
+        info.source_rate = source.rate;
+        info.source_channels = source.channels;
+        let mixer = (self.connect)(&self.settings, &mut info)?;
+        let source = source.at_rate(info.output_rate)?;
+        self.controls = Controls::default();
+        let source = source.processed(self.settings.effects, self.volume, self.controls.clone());
+        let (sink, queue) = Sink::new();
+        // 新建的 sink 默认播放，在送入第一个采样之前恢复暂停状态。
+        if paused {
+            sink.pause();
+        }
+        sink.append(source);
+        // Rodio 空队列初始报告 48 kHz 单声道。每个 Sink 只服务一首歌，
+        // 从首帧就告知混音器真实格式，避免把开头按静音占位源的格式转换。
+        mixer.add(Pcm {
+            samples: Box::new(queue),
+            rate: info.output_rate,
+            channels: info.source_channels,
+        });
+        self.info = Some((track.id, info));
+        self.sink = Some(sink);
+        Ok(())
+    }
+
+    fn position_ms(&self) -> u64 {
+        self.started_at_ms
+            + self
+                .sink
+                .as_ref()
+                .map(|sink| sink.get_pos().as_millis() as u64)
+                .unwrap_or(0)
     }
 
     fn snapshot(&self) -> PlayerSnapshot {
         let track = self.index.and_then(|i| self.queue.get(i));
-        let elapsed = self
-            .sink
-            .as_ref()
-            .map(|sink| sink.get_pos().as_millis() as u64)
-            .unwrap_or(0);
         PlayerSnapshot {
             track_id: track.map(|t| t.id),
             // 如果在 tick 之后才耗尽，保持轮询，下一帧由 tick 推进队列。
             playing: self.sink.as_ref().is_some_and(|sink| !sink.is_paused()),
-            position_ms: self.started_at_ms + elapsed,
+            position_ms: self.position_ms(),
             duration_ms: track.map(|t| t.duration_ms).unwrap_or(0),
             volume: self.volume,
             queue: self.queue.iter().map(|t| t.id).collect(),
             queue_index: self.index,
+            audio: self
+                .sink
+                .as_ref()
+                .and(self.info.as_ref())
+                .map(|(_, info)| info.clone()),
         }
     }
 }
 
-fn open_track(track: &Track, offset_ms: u64) -> Result<Box<dyn Source<Item = i16> + Send>> {
-    let file = File::open(&track.path)?;
-    let mut decoder =
-        Decoder::new(BufReader::new(file)).map_err(|e| Error::msg(format!("无法解码：{e}")))?;
-    let start = track.start_ms + offset_ms;
+struct Pcm {
+    samples: Box<dyn Iterator<Item = f32> + Send>,
+    rate: u32,
+    channels: u16,
+}
+
+impl Pcm {
+    fn processed(mut self, effects: Effects, volume: f32, controls: Controls) -> Self {
+        let (rate, channels) = (self.rate, self.channels);
+        let mut processor = Processor::new(rate, channels, effects, volume);
+        let mut frame = vec![0.; usize::from(channels)];
+        let mut channel = frame.len();
+        let mut remaining = 0;
+        let samples = std::iter::from_fn(move || {
+            if channel == frame.len() {
+                // 滑动时只取最新值；音频回调不等待命令线程释放锁。
+                if remaining == 0 {
+                    if let Some((fx, volume)) = controls.try_lock().ok().and_then(|mut c| c.take())
+                    {
+                        processor.update(fx, volume);
+                    }
+                    remaining = 128;
+                }
+                remaining -= 1;
+                for sample in &mut frame {
+                    *sample = self.next()?;
+                }
+                processor.process(&mut frame);
+                channel = 0;
+            }
+            let value = frame[channel];
+            channel += 1;
+            Some(value)
+        });
+        Self {
+            samples: Box::new(samples),
+            rate,
+            channels,
+        }
+    }
+}
+
+impl Iterator for Pcm {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        self.samples.next()
+    }
+}
+
+impl Source for Pcm {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+fn open_track(track: &Track, offset_ms: u64) -> Result<Pcm> {
+    let decode = || {
+        Decoder::try_from(File::open(&track.path)?)
+            .map_err(|e| Error::msg(format!("无法解码：{e}")))
+    };
+    let mut decoder = decode()?;
+    let rate = decoder.sample_rate();
+    let channels = decoder.channels();
+    let start = track.start_ms.saturating_add(offset_ms);
+    let samples = |ms: u64| {
+        let frames = ms.saturating_mul(u64::from(rate)) / 1000;
+        usize::try_from(frames.saturating_mul(u64::from(channels))).unwrap_or(usize::MAX)
+    };
     // skip_duration 会从头解码并丢弃样本，长 MP3 跳到后半段会卡住数秒。
-    let seeked = start == 0 || decoder.try_seek(Duration::from_millis(start)).is_ok();
-    let mut source: Box<dyn Source<Item = i16> + Send> = Box::new(decoder.convert_samples());
-    if start > 0 && !seeked {
-        source = Box::new(source.skip_duration(Duration::from_millis(start)));
-    }
-    if let Some(end_ms) = track.end_ms {
-        let remain = end_ms.saturating_sub(start);
-        source = Box::new(source.take_duration(Duration::from_millis(remain)));
-    }
-    Ok(source)
+    let skip = if start > 0 && decoder.try_seek(Duration::from_millis(start)).is_err() {
+        decoder = decode()?;
+        samples(start)
+    } else {
+        0
+    };
+    // 按整帧裁切，避免逐样本取整的时间误差累积到下一条 CUE 分轨。
+    let limit = track.end_ms.map_or(usize::MAX, |end| {
+        samples(end).saturating_sub(samples(start))
+    });
+    Ok(Pcm {
+        samples: Box::new(decoder.skip(skip).take(limit)),
+        rate,
+        channels,
+    })
 }
 
 #[cfg(test)]
@@ -309,13 +418,176 @@ mod tests {
     use super::*;
     use crate::{db::Database, scan::scan_file, TrackQuery};
 
+    fn idle(settings: &AudioSettings, info: &mut AudioInfo) -> Result<Mixer> {
+        info.output_rate = settings.rate.unwrap_or(info.source_rate);
+        Ok(rodio::mixer::mixer(2, info.output_rate).0)
+    }
+
+    #[test]
+    fn mixer_preserves_stereo_from_the_first_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        let mut wav = b"RIFF\x24\x10\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x44\xac\0\0\x10\xb1\x02\0\x04\0\x10\0data\0\x10\0\0".to_vec();
+        wav.extend([0, 64, 0, 192].repeat(1024));
+        std::fs::write(&path, wav).unwrap();
+        let (mixer, mut out) = rodio::mixer::mixer(2, 44100);
+        let mut state = AudioState::new(move |_, info| {
+            info.output_rate = 44100;
+            Ok(mixer.clone())
+        });
+        state.handle(Command::Play {
+            tracks: vec![long_track(&path, 1)],
+            index: 0,
+        });
+        for _ in 0..1024 {
+            assert_eq!(out.next(), Some(0.425));
+            assert_eq!(out.next(), Some(-0.425));
+        }
+    }
+
+    #[test]
+    #[ignore = "需要可用的系统音频设备；只输出静音 WAV"]
+    fn silent_device_playback_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("silent.wav");
+        write_long_wav(&path, 2);
+        let mut state = AudioState::new(output::connector());
+        state.handle(Command::Play {
+            tracks: vec![long_track(&path, 2)],
+            index: 0,
+        });
+        let first = state.snapshot().audio.unwrap();
+        eprintln!("自动输出：{first:?}");
+        state.handle(Command::Pause);
+        state.handle(Command::Audio(AudioSettings {
+            device: Some("QuXia missing device for test".into()),
+            rate: Some(48000),
+            effects: Effects {
+                enabled: true,
+                ..Default::default()
+            },
+        }));
+        let fixed = state.snapshot().audio.unwrap();
+        eprintln!("设备回退：{fixed:?}");
+        assert!(fixed.fallback);
+        assert!(!state.snapshot().playing);
+        state.handle(Command::Resume);
+        let start = std::time::Instant::now();
+        while !state.sink.as_ref().unwrap().empty() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::park_timeout(Duration::from_millis(25));
+        }
+        assert!(start.elapsed() > Duration::from_secs(1));
+        state.tick();
+        assert!(state.snapshot().track_id.is_none());
+    }
+
+    #[test]
+    fn audio_settings_upgrade_and_roundtrip() {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let mut settings = db.settings().unwrap();
+        assert!(!settings.audio.effects.enabled);
+        settings.audio.rate = Some(48000);
+        settings.audio.device = Some("USB 音箱".into());
+        settings.audio.effects.enabled = true;
+        settings.audio.effects.bands[2] = -4.;
+        db.save_settings(&settings).unwrap();
+        assert_eq!(db.settings().unwrap().audio, settings.audio);
+    }
+
+    #[test]
+    fn play_retries_after_output_is_available_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.wav");
+        write_long_wav(&path, 1);
+        let mut first = true;
+        let mut state = AudioState::new(move |settings, info| {
+            if std::mem::take(&mut first) {
+                return Err(Error::msg("设备暂时不可用"));
+            }
+            idle(settings, info)
+        });
+        state.handle(Command::Play {
+            tracks: vec![long_track(&path, 1)],
+            index: 0,
+        });
+        assert!(!state.snapshot().playing);
+        state.handle(Command::Toggle);
+        assert!(state.snapshot().playing);
+    }
+
+    #[test]
+    fn metadata_uses_the_stream_instead_of_the_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrong.mp3");
+        write_long_wav(&path, 1);
+        assert_eq!(output::source_info(path.to_str().unwrap()).format, "WAV");
+    }
+
+    #[test]
+    fn snapshot_reports_source_separately_from_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.wav");
+        write_long_wav(&path, 1);
+        let mut state = queued();
+        state.handle(Command::Play {
+            tracks: vec![long_track(&path, 1)],
+            index: 0,
+        });
+        let info = state.snapshot().audio.unwrap();
+        assert_eq!(info.source_rate, 44100);
+        assert_eq!(info.bit_depth, Some(16));
+        assert_eq!(info.output_rate, 44100);
+        state.handle(Command::Pause);
+        state.handle(Command::Seek(250));
+        let mut settings = AudioSettings {
+            rate: Some(48000),
+            ..Default::default()
+        };
+        state.handle(Command::Audio(settings.clone()));
+        let snapshot = state.snapshot();
+        assert!(!snapshot.playing);
+        assert_eq!(snapshot.position_ms, 250);
+        assert_eq!(snapshot.audio.unwrap().output_rate, 48000);
+        let controls = state.controls.clone();
+        settings.effects.enabled = true;
+        state.handle(Command::Audio(settings));
+        assert!(Arc::ptr_eq(&controls, &state.controls));
+        assert!(controls.lock().unwrap().unwrap().0.enabled);
+        state.handle(Command::Stop);
+        assert!(state.snapshot().audio.is_none());
+    }
+
+    #[test]
+    fn decode_preserves_samples_below_one_16_bit_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("precision.wav");
+        let mut wav = b"RIFF\x24\x03\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\xcc\x04\x02\0\x03\0\x18\0data\0\x03\0\0".to_vec();
+        wav.extend([1, 0, 0].repeat(256));
+        std::fs::write(&path, wav).unwrap();
+        let mut source = open_track(&long_track(&path, 1), 0).unwrap();
+        assert_eq!(f64::from(source.next().unwrap()), 1.0 / 8388608.0);
+    }
+
+    #[test]
+    fn cue_seek_limits_audio_to_the_remaining_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cue.wav");
+        write_long_wav(&path, 1);
+        let mut track = long_track(&path, 1);
+        track.start_ms = 200;
+        track.end_ms = Some(500);
+        assert_eq!(open_track(&track, 200).unwrap().count(), 4410);
+        assert_eq!(open_track(&track, 300).unwrap().count(), 0);
+    }
+
     fn queued() -> AudioState {
         let db = Database::open(std::path::Path::new(":memory:")).unwrap();
         let root = db.add_root(".").unwrap();
         let tracks = ["A.wav", "B.wav", "C.wav", "D.wav"]
             .map(|name| scan_file(std::path::Path::new(name)).unwrap());
         db.replace_root_tracks(root.id, &tracks).unwrap();
-        let mut state = AudioState::new(|| Ok(Sink::new_idle().0));
+        let mut state = AudioState::new(idle);
         state.queue = db.query_tracks(&TrackQuery::default()).unwrap();
         state.index = Some(1);
         state
@@ -324,7 +596,7 @@ mod tests {
     #[test]
     fn file_changes_update_pending_tracks_without_restarting_current_audio() {
         let mut state = queued();
-        let (sink, _output) = Sink::new_idle();
+        let (sink, _output) = Sink::new();
         sink.pause();
         state.sink = Some(sink);
         let ids = state.snapshot().queue;
@@ -357,7 +629,7 @@ mod tests {
     fn volume_at_end_of_queue_does_not_publish_a_stale_paused_song() {
         let mut state = queued();
         state.index = Some(3);
-        state.sink = Some(Sink::new_idle().0);
+        state.sink = Some(Sink::new().0);
         state.handle(Command::Volume(0.25));
         let (tx, rx) = mpsc::channel();
         state.handle(Command::Snapshot(tx));
@@ -419,7 +691,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("long.wav");
         write_long_wav(&path, 30);
-        let mut state = AudioState::new(|| Ok(Sink::new_idle().0));
+        let mut state = AudioState::new(idle);
         state.handle(Command::Play {
             tracks: vec![long_track(&path, 30)],
             index: 0,
@@ -447,7 +719,7 @@ mod tests {
         ));
         let mut track = long_track(path, 30);
         track.file_name = "seek-30s.mp3".into();
-        let mut state = AudioState::new(|| Ok(Sink::new_idle().0));
+        let mut state = AudioState::new(idle);
         state.handle(Command::Play {
             tracks: vec![track],
             index: 0,

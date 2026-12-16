@@ -60,6 +60,9 @@ struct PlayerApp {
     seek: Option<f32>,
     seek_pending: bool,
     seek_deadline: Option<Instant>,
+    audio_open: bool,
+    output_devices: Vec<String>,
+    audio_dirty: bool,
 }
 
 impl PlayerApp {
@@ -78,6 +81,7 @@ impl PlayerApp {
                 volume: 0.85,
                 queue: Vec::new(),
                 queue_index: None,
+                audio: None,
             },
             playing_track: None,
             cover: None,
@@ -92,6 +96,9 @@ impl PlayerApp {
             seek: None,
             seek_pending: false,
             seek_deadline: None,
+            audio_open: false,
+            output_devices: Vec::new(),
+            audio_dirty: false,
         }
     }
 
@@ -109,6 +116,7 @@ impl PlayerApp {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Settings(settings) => self.settings = settings,
+                Event::OutputDevices(devices) => self.output_devices = devices,
                 Event::Catalog(catalog) => {
                     self.view.replace(catalog);
                     self.loading = false;
@@ -203,6 +211,7 @@ impl eframe::App for PlayerApp {
                 self.layout(ui);
             });
         self.show_dialog(ctx);
+        self.audio_panel(ctx);
         if let Some((msg, error, start)) = &self.notice {
             let timeout = Duration::from_secs(if *error { 8 } else { 3 });
             if start.elapsed() >= timeout {
@@ -257,6 +266,62 @@ mod tests {
             has_lyrics: false,
             file_name: format!("{title}.wav"),
         }
+    }
+
+    #[test]
+    fn quality_button_opens_even_at_minimum_window_size() {
+        let (tx, commands) = std::sync::mpsc::channel();
+        let (_, events) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, events, true);
+        let ctx = egui::Context::default();
+        let paint = |app: &mut PlayerApp, pos, pressed| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(820., 540.),
+                )),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+                app.audio_panel(ctx);
+            })
+        };
+        let pos = egui::pos2(690., 470.);
+        for pressed in [None, Some(true), Some(false)] {
+            paint(&mut app, pos, pressed);
+        }
+        assert!(app.audio_open);
+        assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
+        let output = paint(&mut app, pos, None);
+        let vocal = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "人声" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("应能看到人声预设");
+        for pressed in [None, Some(true), Some(false)] {
+            paint(&mut app, vocal, pressed);
+        }
+        assert!(
+            matches!(commands.try_recv(), Ok(Cmd::Audio { settings, save: true })
+            if settings.effects.enabled && settings.effects.preset == quxia_core::effects::Preset::Vocal)
+        );
     }
 
     #[test]

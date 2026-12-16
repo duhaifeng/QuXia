@@ -20,6 +20,8 @@ pub enum Cmd {
     Next,
     Seek(u64),
     Volume(f32),
+    OutputDevices,
+    Audio { settings: AudioSettings, save: bool },
     Settings(Settings),
     CreatePlaylist(String),
     AddTo(i64, Vec<i64>),
@@ -35,6 +37,7 @@ pub enum Event {
     Catalog(Catalog),
     Settings(Settings),
     Player(PlayerSnapshot),
+    OutputDevices(Vec<String>),
     Media(i64, Option<egui::ColorImage>, LyricsPayload),
     Info(String),
     Error(String),
@@ -158,10 +161,18 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             let Ok(cmd) = commands.recv() else { break };
             Some(cmd)
         };
+        if matches!(cmd, Some(Cmd::OutputDevices)) {
+            events.send(match playback::output_devices() {
+                Ok(devices) => Event::OutputDevices(devices),
+                Err(err) => Event::Error(format!("无法列出输出设备：{err}")),
+            });
+            continue;
+        }
         let mut session = shared.lock().unwrap();
         let lib = &session.library;
         let restart = matches!(cmd, Some(Cmd::Play(..) | Cmd::Prev | Cmd::Next));
         let explicit_play = matches!(cmd, Some(Cmd::Play(..)));
+        let output_change = matches!(cmd, Some(Cmd::Audio { .. } | Cmd::Toggle));
         let tick = cmd.is_none();
         let result = match cmd {
             None => lib.player_snapshot(),
@@ -182,9 +193,37 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
                 session.settings.volume = volume;
                 session.library.set_volume(volume)
             }
+            Some(Cmd::Audio {
+                settings,
+                save: false,
+            }) => {
+                if let Err(err) = lib.apply_audio(settings) {
+                    events.send(Event::Error(err.to_string()));
+                }
+                continue;
+            }
+            Some(Cmd::Audio {
+                settings,
+                save: true,
+            }) => {
+                let mut next = session.settings.clone();
+                next.audio = settings;
+                if let Err(err) = lib.save_settings(&next) {
+                    let _ = lib.apply_audio(session.settings.audio.clone());
+                    events.send(Event::Settings(session.settings.clone()));
+                    events.send(Event::Error(err.to_string()));
+                    continue;
+                }
+                let result = lib
+                    .apply_audio(next.audio.clone())
+                    .and_then(|_| lib.player_snapshot());
+                session.settings = next;
+                result
+            }
             Some(Cmd::Settings(mut settings)) => {
                 settings.auto_enrich &= !readonly;
                 settings.volume = session.settings.volume;
+                settings.audio = session.settings.audio.clone();
                 if let Err(err) = lib.save_settings(&settings) {
                     events.send(Event::Error(err.to_string()));
                 } else {
@@ -220,9 +259,10 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
         let id = snapshot.track_id;
         let changed = restart || id != session.now.id;
         let playing = snapshot.playing;
+        let failed_output = output_change && id.is_some() && snapshot.audio.is_none();
         poll = playing;
         events.send(Event::Player(snapshot));
-        if !playing && (explicit_play || (changed && id.is_some())) {
+        if !playing && (explicit_play || failed_output || (changed && id.is_some())) {
             events.send(Event::Error(
                 "无法播放曲目，请检查音频文件、格式及输出设备".into(),
             ));

@@ -58,6 +58,26 @@ fn readonly_starts_with_catalog_and_settings_and_cannot_delete_or_enrich() {
     ));
     tx.send(Cmd::Play(vec![track.id], track.id + 1)).unwrap();
     assert!(matches!(receive(), Event::Error(msg) if msg.contains("曲目")));
+    let mut tuning = AudioSettings::default();
+    tuning.effects.enabled = true;
+    tuning.effects.bands[3] = 2.5;
+    tx.send(Cmd::Audio {
+        settings: tuning.clone(),
+        save: false,
+    })
+    .unwrap();
+    tx.send(Cmd::Volume(0.55)).unwrap();
+    assert!(matches!(receive(), Event::Player(s) if s.volume == 0.55));
+    let persisted = db::Database::open(&dir.join("library.sqlite")).unwrap();
+    assert!(!persisted.settings().unwrap().audio.effects.enabled);
+    tx.send(Cmd::Audio {
+        settings: tuning.clone(),
+        save: true,
+    })
+    .unwrap();
+    assert!(matches!(receive(), Event::Player(_)));
+    assert_eq!(persisted.settings().unwrap().audio, tuning);
+    drop(persisted);
     tx.send(Cmd::Settings(Settings {
         lyrics_visible: false,
         ..Settings::default()
@@ -79,6 +99,7 @@ fn readonly_starts_with_catalog_and_settings_and_cannot_delete_or_enrich() {
         .settings()
         .unwrap();
     assert!(!saved.lyrics_visible && !saved.auto_enrich);
+    assert_eq!(saved.audio, tuning);
     fs::remove_dir_all(dir).unwrap();
 }
 

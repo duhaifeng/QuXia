@@ -3,6 +3,7 @@ use eframe::egui::*;
 use egui_phosphor::regular as ph;
 use quxia_core::FolderNode;
 
+mod audio;
 mod transport;
 
 const ROW: f32 = 34.;

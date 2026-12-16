@@ -529,7 +529,22 @@ impl Database {
             match row.0.as_str() {
                 "auto_enrich" => settings.auto_enrich = row.1 == "1",
                 "lyrics_visible" => settings.lyrics_visible = row.1 == "1",
-                "volume" => settings.volume = row.1.parse().unwrap_or(0.85),
+                "volume" => {
+                    settings.volume = row
+                        .1
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| (0.0..=1.0).contains(v))
+                        .unwrap_or(settings.volume)
+                }
+                "audio" => {
+                    settings.audio = serde_json::from_str(&row.1).unwrap_or_default();
+                    settings.audio.effects = settings.audio.effects.sanitized();
+                    settings.audio.rate = settings
+                        .audio
+                        .rate
+                        .filter(|r| matches!(r, 44100 | 48000 | 96000));
+                }
                 "sidebar_width" => {
                     settings.sidebar_width = row.1.parse().unwrap_or(settings.sidebar_width)
                 }
@@ -553,6 +568,7 @@ impl Database {
                 if settings.lyrics_visible { "1" } else { "0" }.to_string(),
             ),
             ("volume", settings.volume.to_string()),
+            ("audio", serde_json::to_string(&settings.audio)?),
             ("sidebar_width", settings.sidebar_width.to_string()),
             ("lyrics_width", settings.lyrics_width.to_string()),
         ];
