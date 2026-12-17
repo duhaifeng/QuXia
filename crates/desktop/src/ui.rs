@@ -29,17 +29,22 @@ impl PlayerApp {
             self.settings.lyrics_width,
         );
         self.sidebar(&mut sub(ui, rect(0., 0., side, h), "sidebar"));
-        self.table(&mut sub(ui, rect(side, 0., w - side - lyrics, h), "songs"));
-        if lyrics > 0. {
-            self.details(&mut sub(ui, rect(w - lyrics, 0., lyrics, h), "details"));
+        if self.audio_open {
+            self.audio_page(&mut sub(ui, rect(side, 0., w - side, h), "audio"));
+            self.resize_panes(ui, w, h, side, 0.);
+        } else {
+            self.table(&mut sub(ui, rect(side, 0., w - side - lyrics, h), "songs"));
+            if lyrics > 0. {
+                self.details(&mut sub(ui, rect(w - lyrics, 0., lyrics, h), "details"));
+            }
+            self.resize_panes(ui, w, h, side, lyrics);
         }
-        self.resize_panes(ui, w, h, side, lyrics);
         self.transport(&mut sub(ui, rect(0., h, w, 88.), "transport"));
         if self.dialog.is_none() && !ui.ctx().wants_keyboard_input() {
             if ui.input(|i| i.key_pressed(Key::Space)) {
                 self.toggle();
             }
-            if ui.input(|i| i.key_pressed(Key::Enter)) {
+            if !self.audio_open && ui.input(|i| i.key_pressed(Key::Enter)) {
                 if let Some(id) = self
                     .view
                     .anchor
@@ -101,6 +106,7 @@ impl PlayerApp {
             let row = rect(11., 105. + i as f32 * 40., w - 22., 36.);
             let res = ui.interact(row, ui.id().with(i), Sense::click());
             if res.clicked() {
+                self.audio_open = false;
                 self.tab = i;
                 let catalog = &self.view.catalog;
                 let source = match i {
@@ -119,7 +125,7 @@ impl PlayerApp {
                 };
                 self.view.open(source.unwrap_or_default());
             }
-            let accent = self.tab == i;
+            let accent = !self.audio_open && self.tab == i;
             if accent || res.hovered() || res.has_focus() {
                 ui.painter()
                     .rect_filled(row, 8., if accent { active_fill() } else { raised() });
@@ -139,7 +145,7 @@ impl PlayerApp {
                 Align2::RIGHT_CENTER,
                 count.to_string(),
                 FontId::proportional(12.),
-                if i == self.tab { mint() } else { dim() },
+                if accent { mint() } else { dim() },
             );
         }
         ui.painter()
@@ -227,7 +233,7 @@ impl PlayerApp {
                     };
                     let (row, res) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
-                    let chosen = source == self.view.source;
+                    let chosen = !self.audio_open && source == self.view.source;
                     if res.hovered() || chosen {
                         ui.painter().rect_filled(
                             row,
@@ -272,6 +278,7 @@ impl PlayerApp {
             });
         }
         if let Some(source) = choice {
+            self.audio_open = false;
             self.tab = tab;
             self.view.open(source);
         }
@@ -794,8 +801,8 @@ fn folder_row(
 ) {
     let (row, res) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
     let x = row.left() + 8. + (level.min(6) as f32) * 12.;
-    let active =
-        matches!(&app.view.source,Source::Folder(id,path) if *id==node.root_id && *path==node.path);
+    let active = !app.audio_open
+        && matches!(&app.view.source,Source::Folder(id,path) if *id==node.root_id && *path==node.path);
     let open = ui.data(|d| d.get_temp::<bool>(res.id)).unwrap_or(true);
     if active || res.hovered() {
         ui.painter()
