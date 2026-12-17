@@ -5,6 +5,7 @@ use quxia_core::FolderNode;
 use std::time::Instant;
 
 mod audio;
+mod settings;
 mod transport;
 
 const ROW: f32 = 34.;
@@ -53,22 +54,22 @@ impl PlayerApp {
     fn sidebar(&mut self, ui: &mut Ui) {
         let r = ui.max_rect();
         let w = r.width();
-        ui.painter().rect_filled(r, 0., PANEL);
+        ui.painter().rect_filled(r, 0., panel());
         ui.painter()
-            .vline(w - 0.5, r.y_range(), Stroke::new(1_f32, LINE));
+            .vline(w - 0.5, r.y_range(), Stroke::new(1_f32, line()));
         let c = pos2(36., 38.);
         let p = ui.painter();
-        p.circle_filled(c, 16., MINT);
-        p.circle_stroke(c, 11.75, Stroke::new(1.8_f32, PANEL));
+        p.circle_filled(c, 16., mint());
+        p.circle_stroke(c, 11.75, Stroke::new(1.8_f32, panel()));
         p.circle_stroke(c, 8.75, Stroke::new(1_f32, Color32::from_black_alpha(95)));
-        p.circle_stroke(c, 5.75, Stroke::new(1.6_f32, PANEL));
-        p.circle_filled(c, 1.9, PANEL);
+        p.circle_stroke(c, 5.75, Stroke::new(1.6_f32, panel()));
+        p.circle_filled(c, 1.9, panel());
 
         let pivot = c + vec2(12., -12.);
         let bend = c + vec2(12., -4.5);
         let head = [c + vec2(10., -2.5), c + vec2(7.75, -0.25)];
         // 先用侧栏底色留出缺口，让唱臂跨过唱片纹路时仍有清晰的轮廓。
-        for (color, inset) in [(PANEL, 1.4_f32), (MINT, 0.)] {
+        for (color, inset) in [(panel(), 1.4_f32), (mint(), 0.)] {
             p.circle_filled(pivot, 2.8 + inset, color);
             p.add(Shape::line(
                 vec![pivot, bend, head[0]],
@@ -76,9 +77,16 @@ impl PlayerApp {
             ));
             p.line_segment(head, Stroke::new(3.6 + inset * 2., color));
         }
-        p.circle_filled(pivot, 1.1, PANEL);
-        text(ui, rect(62., 17., 136., 40.), "曲匣", 24., TEXT);
-        text(ui, rect(22., 74., 130., 24.), "我的音乐", 12., DIM);
+        p.circle_filled(pivot, 1.1, panel());
+        text(ui, rect(62., 17., 136., 40.), "曲匣", 24., ink());
+        text(
+            ui,
+            rect(22., 74., (w - 96.).max(40.), 24.),
+            "我的音乐",
+            12.,
+            dim(),
+        );
+        self.settings_button(ui, pos2(w - 60., 86.));
         if icon(
             ui,
             pos2(w - 28., 86.),
@@ -106,7 +114,7 @@ impl PlayerApp {
                         .artists
                         .first()
                         .map(|a| Source::Artist(a.0.clone())),
-                    4 => catalog.playlists.first().map(|p| Source::Playlist(p.id)),
+                    4 => Some(Source::Liked),
                     _ => None,
                 };
                 self.view.open(source.unwrap_or_default());
@@ -114,9 +122,9 @@ impl PlayerApp {
             let accent = self.tab == i;
             if accent || res.hovered() || res.has_focus() {
                 ui.painter()
-                    .rect_filled(row, 8., if accent { ACTIVE } else { RAISED });
+                    .rect_filled(row, 8., if accent { active_fill() } else { raised() });
             }
-            let color = if accent { MINT } else { TEXT };
+            let color = if accent { mint() } else { ink() };
             center(ui, rect(18., row.top(), 30., 36.), glyph, 19., color);
             text(ui, rect(56., row.top(), 110., 36.), title, 14., color);
             let count = match i {
@@ -131,13 +139,13 @@ impl PlayerApp {
                 Align2::RIGHT_CENTER,
                 count.to_string(),
                 FontId::proportional(12.),
-                if i == self.tab { MINT } else { DIM },
+                if i == self.tab { mint() } else { dim() },
             );
         }
         ui.painter()
-            .hline(20. ..=w - 20., 319., Stroke::new(1_f32, LINE));
+            .hline(20. ..=w - 20., 319., Stroke::new(1_f32, line()));
         let tab = self.tab.max(1);
-        text(ui, rect(22., 327., 110., 36.), TABS[tab].1, 12., DIM);
+        text(ui, rect(22., 327., 110., 36.), TABS[tab].1, 12., dim());
         if tab == 1
             && icon(
                 ui,
@@ -171,7 +179,7 @@ impl PlayerApp {
             let n = match tab {
                 2 => self.view.albums.len(),
                 3 => self.view.artists.len(),
-                _ => self.view.catalog.playlists.len(),
+                _ => self.view.catalog.playlists.len() + 1,
             };
             scroll.show_rows(&mut list, 32., n, |ui, range| {
                 for i in range {
@@ -202,30 +210,60 @@ impl PlayerApp {
                             )
                         }
                         _ => {
-                            let p = &self.view.catalog.playlists[i];
-                            (Source::Playlist(p.id), p.name.as_str(), p.count as usize)
+                            if i == 0 {
+                                let count = self
+                                    .view
+                                    .catalog
+                                    .tracks
+                                    .iter()
+                                    .filter(|track| track.stars == 5)
+                                    .count();
+                                (Source::Liked, "我喜欢", count)
+                            } else {
+                                let p = &self.view.catalog.playlists[i - 1];
+                                (Source::Playlist(p.id), p.name.as_str(), p.count as usize)
+                            }
                         }
                     };
                     let (row, res) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
                     let chosen = source == self.view.source;
                     if res.hovered() || chosen {
-                        ui.painter()
-                            .rect_filled(row, 6., if chosen { ACTIVE } else { RAISED });
+                        ui.painter().rect_filled(
+                            row,
+                            6.,
+                            if chosen { active_fill() } else { raised() },
+                        );
+                    }
+                    let liked_row = matches!(source, Source::Liked);
+                    if liked_row {
+                        glyph(
+                            ui,
+                            rect(row.left(), row.top(), 32., 32.),
+                            ph::HEART,
+                            15.,
+                            if chosen { mint() } else { muted() },
+                            true,
+                        );
                     }
                     text(
                         ui,
-                        rect(row.left() + 12., row.top(), row.width() - 57., 32.),
+                        rect(
+                            row.left() + if liked_row { 32. } else { 12. },
+                            row.top(),
+                            row.width() - if liked_row { 77. } else { 57. },
+                            32.,
+                        ),
                         name,
                         13.,
-                        if chosen { MINT } else { TEXT },
+                        if chosen { mint() } else { ink() },
                     );
                     ui.painter().text(
                         row.right_center() - vec2(12., 0.),
                         Align2::RIGHT_CENTER,
                         n.to_string(),
                         FontId::proportional(12.),
-                        DIM,
+                        dim(),
                     );
                     if res.on_hover_text(name).clicked() {
                         choice = Some(source);
@@ -239,7 +277,7 @@ impl PlayerApp {
         }
         let y = r.bottom() - 27.;
         ui.painter()
-            .hline(20. ..=w - 20., y - 26., Stroke::new(1_f32, LINE));
+            .hline(20. ..=w - 20., y - 26., Stroke::new(1_f32, line()));
         let on = self.settings.auto_enrich;
         let toggle = ui
             .interact(
@@ -253,7 +291,7 @@ impl PlayerApp {
             rect(18., y - 16., 30., 32.),
             ph::SPARKLE,
             17.,
-            if on { MINT } else { DIM },
+            if on { mint() } else { dim() },
         );
         text(
             ui,
@@ -264,17 +302,17 @@ impl PlayerApp {
                 "自动补全"
             },
             13.,
-            SUB,
+            muted(),
         );
         ui.painter().rect_filled(
             rect(w - 53., y - 8., 30., 16.),
             8.,
-            if on { MINT } else { LINE },
+            if on { mint() } else { line() },
         );
         ui.painter().circle_filled(
             pos2(w - if on { 31. } else { 45. }, y),
             5.5,
-            if on { BG } else { SUB },
+            if on { bg() } else { muted() },
         );
         if toggle.clicked() && !self.readonly {
             self.settings.auto_enrich = !on;
@@ -332,20 +370,26 @@ impl PlayerApp {
         let sw = (w * 0.38).clamp(174., 270.);
         let search = rect(x + w - sw, 22., sw, 34.);
         let title = self.view.title();
-        text(ui, rect(x + 4., 12., w - sw - 20., 32.), title, 22., TEXT);
+        text(ui, rect(x + 4., 12., w - sw - 20., 32.), title, 22., ink());
         let caption = if self.loading {
             "正在打开曲库…".into()
         } else {
             format!("{} 首歌曲", self.view.rows.len())
         };
-        text(ui, rect(x + 5., 44., w - sw - 20., 20.), &caption, 12., SUB);
-        ui.painter().rect_filled(search, 10., RAISED);
+        text(
+            ui,
+            rect(x + 5., 44., w - sw - 20., 20.),
+            &caption,
+            12.,
+            muted(),
+        );
+        ui.painter().rect_filled(search, 10., raised());
         center(
             ui,
             rect(search.left() + 6., 22., 26., 34.),
             ph::MAGNIFYING_GLASS,
             17.,
-            SUB,
+            muted(),
         );
         let edit = ui.put(
             search.shrink2(vec2(34., 4.)),
@@ -383,14 +427,16 @@ impl PlayerApp {
         } else {
             0.59
         };
-        let body = w - 104.;
+        let mark = 28.;
+        let body = w - 104. - mark;
+        let origin = mark;
         let mut columns = vec![
-            (Column::Number, "#", 0., 44.),
-            (Column::Title, "标题", 44., body * col),
+            (Column::Number, "#", origin, 44.),
+            (Column::Title, "标题", origin + 44., body * col),
             (
                 Column::Artist,
                 "艺人",
-                44. + body * col,
+                origin + 44. + body * col,
                 body * if show_file {
                     0.18
                 } else if show_album {
@@ -404,21 +450,27 @@ impl PlayerApp {
             columns.push((
                 Column::Album,
                 "专辑",
-                44. + body * if show_file { 0.46 } else { 0.66 },
+                origin + 44. + body * if show_file { 0.46 } else { 0.66 },
                 body * if show_file { 0.24 } else { 0.34 },
             ));
         }
         if show_file {
-            columns.push((Column::File, "文件", 44. + body * 0.70, body * 0.30));
+            columns.push((
+                Column::File,
+                "文件",
+                origin + 44. + body * 0.70,
+                body * 0.30,
+            ));
         }
         columns.push((Column::Duration, "时长", w - 60., 60.));
+        glyph(ui, rect(x, 73., mark, 34.), ph::HEART, 14., muted(), false);
         for &(key, label, offset, width) in &columns {
             let r = rect(x + offset, 73., width, 34.);
             let res = ui.interact(r, ui.id().with(label), Sense::click());
             if res.clicked() {
                 self.view.sort_by(key);
             }
-            let color = if res.hovered() { TEXT } else { SUB };
+            let color = if res.hovered() { ink() } else { muted() };
             if key == Column::Number {
                 center(ui, r, label, 13., color);
             } else if key == Column::Duration {
@@ -437,12 +489,12 @@ impl PlayerApp {
                         ph::CARET_UP
                     },
                     12.,
-                    MINT,
+                    mint(),
                 );
             }
         }
         ui.painter()
-            .hline(x..=x + w, 108., Stroke::new(1_f32, LINE));
+            .hline(x..=x + w, 108., Stroke::new(1_f32, line()));
         if self.view.rows.is_empty() {
             let c = area.center() + vec2(0., 18.);
             let empty = self.view.catalog.tracks.is_empty();
@@ -451,17 +503,21 @@ impl PlayerApp {
                 Rect::from_center_size(c - vec2(0., 58.), Vec2::splat(68.)),
                 ph::VINYL_RECORD,
                 50.,
-                MINT,
+                mint(),
             );
+            let liked_empty =
+                matches!(self.view.source, Source::Liked) && self.view.search.is_empty() && !empty;
             let msg = if self.loading {
                 "正在打开曲库"
             } else if empty {
                 "还没有音乐"
+            } else if liked_empty {
+                "还没有喜欢的歌曲"
             } else {
                 "没有匹配的歌曲"
             };
-            center(ui, Rect::from_center_size(c, vec2(w, 32.)), msg, 18., TEXT);
-            if !self.loading {
+            center(ui, Rect::from_center_size(c, vec2(w, 32.)), msg, 18., ink());
+            if !self.loading && !liked_empty {
                 let action = if empty {
                     "添加音乐文件夹"
                 } else {
@@ -470,8 +526,8 @@ impl PlayerApp {
                 if ui
                     .put(
                         Rect::from_center_size(c + vec2(0., 47.), vec2(145., 36.)),
-                        Button::new(RichText::new(action).color(BG))
-                            .fill(MINT)
+                        Button::new(RichText::new(action).color(bg()))
+                            .fill(mint())
                             .corner_radius(9.),
                     )
                     .clicked()
@@ -504,13 +560,40 @@ impl PlayerApp {
                     let id = self.view.catalog.tracks[i].id;
                     let (row, _) = ui.allocate_exact_size(vec2(w, ROW), Sense::hover());
                     let res = ui.interact(row, ui.id().with(("song", id)), Sense::click());
-                    if res.clicked()
+                    let heart_rect = rect(x, row.top(), mark, ROW);
+                    let track_stars = self.view.catalog.tracks[i].stars;
+                    let heart = ui
+                        .interact(heart_rect, ui.id().with(("like", id)), Sense::click())
+                        .on_hover_text(like_tip(
+                            track_stars,
+                            self.view.catalog.tracks[i].cue_index.is_some()
+                                || !quxia_core::tags::file_can_store_rating(
+                                    &self.view.catalog.tracks[i].path,
+                                ),
+                        ));
+                    glyph(
+                        ui,
+                        heart_rect,
+                        ph::HEART,
+                        15.,
+                        if track_stars == 5 {
+                            mint()
+                        } else if heart.hovered() {
+                            ink()
+                        } else {
+                            dim()
+                        },
+                        track_stars == 5,
+                    );
+                    if heart.clicked() && !heart.double_clicked() {
+                        self.set_liked(vec![id], track_stars != 5);
+                    } else if res.clicked()
                         || (res.secondary_clicked() && !self.view.selected.contains(&id))
                     {
                         let m = ui.input(|i| i.modifiers);
                         self.view.select(index, m.command, m.shift);
                     }
-                    if res.double_clicked() {
+                    if res.double_clicked() && !heart.hovered() {
                         self.send(Cmd::Play(self.view.ids(), id));
                     }
                     let selected = self.view.selected.contains(&id);
@@ -520,11 +603,11 @@ impl PlayerApp {
                             row.shrink2(vec2(0., 1.)),
                             6.,
                             if selected {
-                                SELECT
+                                selected_fill()
                             } else if active {
-                                ACTIVE
+                                active_fill()
                             } else {
-                                RAISED
+                                raised()
                             },
                         );
                     }
@@ -544,7 +627,7 @@ impl PlayerApp {
                                             ph::PAUSE
                                         },
                                         17.,
-                                        MINT,
+                                        mint(),
                                     );
                                 } else {
                                     center(
@@ -555,7 +638,7 @@ impl PlayerApp {
                                             |n| n.to_string(),
                                         ),
                                         12.,
-                                        DIM,
+                                        dim(),
                                     );
                                 }
                             }
@@ -564,9 +647,9 @@ impl PlayerApp {
                                 cell,
                                 &track.title,
                                 14.,
-                                if active { MINT } else { TEXT },
+                                if active { mint() } else { ink() },
                             ),
-                            Column::Artist => text(ui, cell, &track.artist, 13., SUB),
+                            Column::Artist => text(ui, cell, &track.artist, 13., muted()),
                             Column::Album => text(
                                 ui,
                                 cell,
@@ -576,16 +659,16 @@ impl PlayerApp {
                                     &track.album
                                 },
                                 13.,
-                                DIM,
+                                dim(),
                             ),
                             Column::Duration => center(
                                 ui,
                                 rect(x + w - 60., row.top(), 60., ROW),
                                 &duration(track.duration_ms),
                                 12.,
-                                SUB,
+                                muted(),
                             ),
-                            Column::File => text(ui, cell, &track.file_name, 13., DIM),
+                            Column::File => text(ui, cell, &track.file_name, 13., dim()),
                             Column::Order => {}
                         }
                     }
@@ -607,24 +690,24 @@ impl PlayerApp {
             .interact(hit, ui.id().with("定位到当前播放"), Sense::click())
             .on_hover_text("定位到当前播放");
         let fill = if response.hovered() || response.has_focus() {
-            RAISED
+            raised()
         } else {
-            PANEL
+            panel()
         };
         ui.painter().circle_filled(at, 20., fill);
         ui.painter()
-            .circle_stroke(at, 20., Stroke::new(1_f32, LINE));
+            .circle_stroke(at, 20., Stroke::new(1_f32, line()));
         center(
             ui,
             hit,
             ph::CROSSHAIR,
             18.,
             if self.player.track_id.is_some() {
-                MINT
+                mint()
             } else if response.hovered() {
-                TEXT
+                ink()
             } else {
-                SUB
+                muted()
             },
         );
         if response.clicked() {
@@ -632,7 +715,7 @@ impl PlayerApp {
         }
     }
 
-    fn locate_playing(&mut self) {
+    pub(crate) fn locate_playing(&mut self) {
         let Some(id) = self.player.track_id else {
             self.notice = Some(("当前没有正在播放的歌曲".into(), false, Instant::now()));
             return;
@@ -645,6 +728,15 @@ impl PlayerApp {
         } else {
             self.notice = Some(("这首歌已经不在曲库里".into(), true, Instant::now()));
         }
+    }
+}
+
+fn like_tip(stars: u8, local_only: bool) -> &'static str {
+    match (stars == 5, local_only) {
+        (true, true) => "取消喜欢，只记在曲匣里",
+        (true, false) => "取消喜欢",
+        (false, true) => "喜欢，只记在曲匣里",
+        (false, false) => "喜欢",
     }
 }
 
@@ -684,7 +776,7 @@ fn splitter(ui: &mut Ui, x: f32, h: f32, id: &str) -> Option<(f32, bool)> {
     let res = ui.interact(hit, ui.id().with(id), Sense::drag());
     if res.hovered() || res.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        ui.painter().vline(x, 0.0..=h, Stroke::new(2_f32, MINT));
+        ui.painter().vline(x, 0.0..=h, Stroke::new(2_f32, mint()));
     }
     if res.dragged() || res.drag_stopped() {
         Some((res.drag_delta().x, res.drag_stopped()))
@@ -707,7 +799,7 @@ fn folder_row(
     let open = ui.data(|d| d.get_temp::<bool>(res.id)).unwrap_or(true);
     if active || res.hovered() {
         ui.painter()
-            .rect_filled(row, 6., if active { ACTIVE } else { RAISED });
+            .rect_filled(row, 6., if active { active_fill() } else { raised() });
     }
     if !node.children.is_empty() {
         center(
@@ -719,7 +811,7 @@ fn folder_row(
                 ph::CARET_RIGHT
             },
             12.,
-            SUB,
+            muted(),
         );
     }
     center(
@@ -727,14 +819,14 @@ fn folder_row(
         rect(x + 10., row.top(), 22., 32.),
         if active { ph::FOLDER_OPEN } else { ph::FOLDER },
         16.,
-        if active { MINT } else { DIM },
+        if active { mint() } else { dim() },
     );
     text(
         ui,
         rect(x + 36., row.top(), row.right() - x - 41., 32.),
         &node.name,
         13.,
-        if active { MINT } else { SUB },
+        if active { mint() } else { muted() },
     );
     if res.clicked() {
         if res.interact_pointer_pos().is_some_and(|p| p.x < x + 14.) && !node.children.is_empty() {

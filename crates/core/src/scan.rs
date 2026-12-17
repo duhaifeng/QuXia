@@ -27,6 +27,8 @@ pub struct ScannedTrack {
     pub has_cover: bool,
     pub has_lyrics: bool,
     pub embedded_lyrics: Option<String>,
+    // None：CUE 或这种格式写不进评分，重扫时保留索引里的星级。
+    pub stars: Option<u8>,
 }
 
 pub fn scan_root(root: &Path) -> Result<Vec<ScannedTrack>> {
@@ -110,6 +112,7 @@ pub fn scan_root(root: &Path) -> Result<Vec<ScannedTrack>> {
                 has_lyrics: sidecar_candidates(&audio_path).iter().any(|p| p.is_file())
                     || tags.lyrics.is_some(),
                 embedded_lyrics: tags.lyrics.clone(),
+                stars: None,
             });
         }
     }
@@ -161,5 +164,6 @@ pub fn scan_file(path: &Path) -> Result<ScannedTrack> {
         has_cover: tags.cover.is_some() || path.parent().and_then(folder_cover).is_some(),
         has_lyrics: sidecar_candidates(path).iter().any(|p| p.is_file()) || tags.lyrics.is_some(),
         embedded_lyrics: tags.lyrics,
+        stars: tags.stars_from_file.then_some(tags.stars),
     })
 }

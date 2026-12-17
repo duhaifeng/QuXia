@@ -71,8 +71,11 @@ struct PlayerApp {
     seek_pending: bool,
     seek_deadline: Option<Instant>,
     audio_open: bool,
+    settings_open: bool,
+    metadata_note: Option<String>,
     output_devices: Vec<String>,
     audio_dirty: bool,
+    revealed: Option<i64>,
 }
 
 impl PlayerApp {
@@ -107,8 +110,11 @@ impl PlayerApp {
             seek_pending: false,
             seek_deadline: None,
             audio_open: false,
+            settings_open: false,
+            metadata_note: None,
             output_devices: Vec::new(),
             audio_dirty: false,
+            revealed: None,
         }
     }
 
@@ -125,7 +131,16 @@ impl PlayerApp {
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Settings(settings) => self.settings = settings,
+                Event::Settings(settings) => {
+                    if settings.scheme != self.settings.scheme {
+                        theme::apply(ctx, settings.scheme);
+                    }
+                    self.settings = settings;
+                }
+                Event::Metadata(text) => {
+                    self.metadata_note = Some(text.clone());
+                    self.notice = Some((text, false, Instant::now()));
+                }
                 Event::OutputDevices(devices) => self.output_devices = devices,
                 Event::Catalog(catalog) => {
                     self.view.replace(catalog);
@@ -133,9 +148,12 @@ impl PlayerApp {
                     if let Some(t) = self.player.track_id.and_then(|id| self.view.track(id)) {
                         self.playing_track = Some(t.clone());
                     }
+                    // 同一首歌只定位一次，重新扫描时不把正在看的列表拽走。
+                    self.reveal_current();
                 }
                 Event::Player(player) => {
-                    if self.player.track_id != player.track_id {
+                    let track_changed = self.player.track_id != player.track_id;
+                    if track_changed {
                         self.playing_track =
                             player.track_id.and_then(|id| self.view.track(id)).cloned();
                         self.lyrics = None;
@@ -147,6 +165,9 @@ impl PlayerApp {
                         self.seek_deadline = None;
                     }
                     self.player = player;
+                    if track_changed {
+                        self.reveal_current();
+                    }
                     if self.seek_pending {
                         let target = self.seek.map_or(0, |fraction| {
                             (fraction * self.player.duration_ms as f32) as u64
@@ -199,6 +220,17 @@ impl PlayerApp {
             self.send(Cmd::Play(self.view.ids(), id));
         }
     }
+
+    fn reveal_current(&mut self) {
+        let Some(id) = self.player.track_id else {
+            return;
+        };
+        if self.revealed == Some(id) || self.view.track(id).is_none() {
+            return;
+        }
+        self.locate_playing();
+        self.revealed = Some(id);
+    }
 }
 
 impl eframe::App for PlayerApp {
@@ -216,12 +248,13 @@ impl eframe::App for PlayerApp {
             ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(theme::BG))
+            .frame(egui::Frame::NONE.fill(theme::bg()))
             .show(ctx, |ui| {
                 self.layout(ui);
             });
         self.show_dialog(ctx);
         self.audio_panel(ctx);
+        self.settings_panel(ctx);
         if let Some((msg, error, start)) = &self.notice {
             let timeout = Duration::from_secs(if *error { 8 } else { 3 });
             if start.elapsed() >= timeout {
@@ -236,7 +269,11 @@ impl eframe::App for PlayerApp {
                             .show(ui, |ui| {
                                 ui.set_max_width(470.);
                                 ui.colored_label(
-                                    if *error { theme::DANGER } else { theme::MINT },
+                                    if *error {
+                                        theme::danger()
+                                    } else {
+                                        theme::mint()
+                                    },
                                     msg,
                                 );
                             });
@@ -275,6 +312,7 @@ mod tests {
             has_cover: false,
             has_lyrics: false,
             file_name: format!("{title}.wav"),
+            stars: 0,
         }
     }
 
@@ -321,6 +359,7 @@ mod tests {
             ("启用音效", false, true, true),
             ("声场拓宽", false, false, true),
             ("声场拓宽", true, true, true),
+            ("低音增强", true, true, true),
         ] {
             let output = paint(&mut app, pos, None);
             let at = output
@@ -350,6 +389,7 @@ mod tests {
                 (enabled, wide, focus),
                 "{label}"
             );
+            assert_eq!(fx.bass_boost, label == "低音增强");
         }
     }
 
@@ -629,6 +669,17 @@ mod tests {
         assert_eq!(view.ids(), vec![2]);
         view.open(Source::Playlist(9));
         assert_eq!(view.ids(), vec![2, 1]);
+        let mut liked = song(3, "心");
+        liked.stars = 5;
+        let mut four = song(4, "四星");
+        four.stars = 4;
+        view.replace(Catalog {
+            tracks: vec![liked, four, song(5, "无")],
+            ..Catalog::default()
+        });
+        view.open(Source::Liked);
+        assert_eq!(view.ids(), vec![3]);
+        assert_eq!(view.title(), "我喜欢");
     }
 
     #[test]
@@ -652,6 +703,69 @@ mod tests {
         assert_eq!(ui::row_offset(0, 200., 10), 0.);
         assert!((ui::row_offset(8, 200., 20) - 189.).abs() < 0.1);
         assert_eq!(ui::row_offset(39, 100., 40), 40. * 34. - 100.);
+    }
+
+    #[test]
+    fn the_list_follows_the_song_when_playback_moves_on() {
+        use quxia_core::PlayerSnapshot;
+        let (tx, _commands) = std::sync::mpsc::channel();
+        let (events, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut app = PlayerApp::new(tx, rx, true);
+        app.tab = 1;
+        app.view.replace(Catalog {
+            tracks: vec![song(1, "a"), song(2, "b"), song(3, "c")],
+            ..Catalog::default()
+        });
+        app.view.open(Source::Folder(1, "/elsewhere".into()));
+        let playing = |id| PlayerSnapshot {
+            track_id: id,
+            playing: true,
+            position_ms: 0,
+            duration_ms: 120_000,
+            volume: 0.85,
+            queue: vec![1, 2, 3],
+            queue_index: Some(0),
+            audio: None,
+        };
+        events.send(Event::Player(playing(Some(1)))).unwrap();
+        app.receive(&ctx);
+        assert!(matches!(app.view.source, Source::All));
+        assert_eq!(app.tab, 0);
+        assert_eq!(app.view.scroll_to, Some(0));
+        app.view.open(Source::Folder(1, "/elsewhere".into()));
+        app.tab = 1;
+        events.send(Event::Player(playing(Some(3)))).unwrap();
+        app.receive(&ctx);
+        assert!(matches!(app.view.source, Source::All));
+        assert_eq!(app.tab, 0);
+        assert_eq!(app.view.scroll_to, Some(2));
+        app.view.scroll_to = None;
+        let mut moved = playing(Some(3));
+        moved.position_ms = 4_000;
+        events.send(Event::Player(moved)).unwrap();
+        app.receive(&ctx);
+        assert!(app.view.scroll_to.is_none());
+
+        let (tx, _commands) = std::sync::mpsc::channel();
+        let (events, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, true);
+        let mut paused = playing(Some(2));
+        paused.playing = false;
+        events.send(Event::Player(paused)).unwrap();
+        app.receive(&ctx);
+        assert!(app.view.scroll_to.is_none());
+        events
+            .send(Event::Catalog(Catalog {
+                tracks: vec![song(1, "a"), song(2, "b"), song(3, "c")],
+                ..Catalog::default()
+            }))
+            .unwrap();
+        app.receive(&ctx);
+        assert!(matches!(app.view.source, Source::All));
+        assert_eq!(app.tab, 0);
+        assert_eq!(app.view.scroll_to, Some(1));
+        assert!(!app.player.playing);
     }
 
     #[test]
@@ -705,5 +819,119 @@ mod tests {
         assert!(matches!(app.view.source, Source::All));
         assert_eq!(app.tab, 0);
         assert!(app.view.ids().contains(&2));
+    }
+
+    #[test]
+    fn repeat_button_cycles_order_list_and_one_song() {
+        use egui::{pos2, vec2, Context, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        use quxia_core::Repeat;
+        let ctx = Context::default();
+        let (tx, commands) = std::sync::mpsc::channel();
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.));
+        let paint = |app: &mut PlayerApp, input: RawInput| {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+            });
+        };
+        let at = pos2(488., 702.);
+        let click = |app: &mut PlayerApp, frame: i32| {
+            for (step, pressed) in [(0, None), (1, Some(true)), (2, Some(false))] {
+                let mut input = RawInput {
+                    screen_rect: Some(screen),
+                    time: Some((frame + step) as f64 * 0.05),
+                    ..Default::default()
+                };
+                input.events.push(egui::Event::PointerMoved(at));
+                if let Some(pressed) = pressed {
+                    input.events.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    });
+                }
+                paint(app, input);
+            }
+        };
+        click(&mut app, 0);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(settings)) if settings.repeat == Repeat::All
+        ));
+        click(&mut app, 3);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(settings)) if settings.repeat == Repeat::One
+        ));
+        click(&mut app, 6);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(settings)) if settings.repeat == Repeat::Shuffle
+        ));
+        click(&mut app, 9);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(settings)) if settings.repeat == Repeat::Off
+        ));
+    }
+
+    #[test]
+    fn settings_button_switches_color_scheme() {
+        use egui::{pos2, vec2, Context, PointerButton, Pos2, RawInput, Rect};
+        use quxia_core::ColorScheme;
+        let ctx = Context::default();
+        let (tx, commands) = std::sync::mpsc::channel();
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, false);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(820., 540.));
+        let paint = |app: &mut PlayerApp, pos: Pos2, pressed: Option<bool>| {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+                app.settings_panel(ctx);
+            })
+        };
+        let gear = pos2(148., 86.);
+        for pressed in [None, Some(true), Some(false)] {
+            paint(&mut app, gear, pressed);
+        }
+        assert!(app.settings_open);
+        let output = paint(&mut app, gear, None);
+        let at = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "浅色" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("设置窗口应显示浅色");
+        for pressed in [None, Some(true), Some(false)] {
+            paint(&mut app, at, pressed);
+        }
+        assert_eq!(app.settings.scheme, ColorScheme::Light);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(settings)) if settings.scheme == ColorScheme::Light
+        ));
     }
 }

@@ -1,8 +1,8 @@
 use crate::error::{Error, Result};
 use crate::scan::ScannedTrack;
 use crate::types::{
-    FileVersion, FolderNode, LibraryRoot, LyricsPayload, NamedCount, Playlist, Settings, Track,
-    TrackQuery,
+    ColorScheme, FileVersion, FolderNode, LibraryRoot, LyricsPayload, NamedCount, Playlist, Repeat,
+    Settings, Track, TrackQuery,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, HashMap};
@@ -91,6 +91,18 @@ impl Database {
                 last_track = MAX(last_track, excluded.last_track);
             ",
         )?;
+        let mut columns = conn.prepare("PRAGMA table_info(tracks)")?;
+        let names = columns.query_map([], |row| row.get::<_, String>(1))?;
+        let has_stars = names
+            .filter_map(|name| name.ok())
+            .any(|name| name == "stars");
+        drop(columns);
+        if !has_stars {
+            conn.execute(
+                "ALTER TABLE tracks ADD COLUMN stars INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -161,13 +173,14 @@ impl Database {
                 "INSERT INTO tracks(
                     root_id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album,
                     album_artist, track_number, disc_number, duration_ms, year, genre, has_cover,
-                    has_lyrics, file_name, folder, id
+                    has_lyrics, file_name, folder, stars, id
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
-                    ?17 OR EXISTS (SELECT 1 FROM lyrics WHERE track_id = ?20),?18,?19,?20)
+                    ?17 OR EXISTS (SELECT 1 FROM lyrics WHERE track_id = ?21),?18,?19,COALESCE(?20, 0),?21)
                 ON CONFLICT(id) DO UPDATE SET
                     (cue_path, start_ms, end_ms, title, artist, album, album_artist, track_number,
-                     disc_number, duration_ms, year, genre, has_cover, has_lyrics) =
-                    (?3,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,excluded.has_lyrics)",
+                     disc_number, duration_ms, year, genre, has_cover, has_lyrics, stars) =
+                    (?3,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,excluded.has_lyrics,
+                     COALESCE(?20, tracks.stars))",
             )?;
             for track in tracks {
                 let key = (track.path.to_string_lossy().into_owned(), track.cue_index);
@@ -210,6 +223,7 @@ impl Database {
                     track.has_lyrics as i64,
                     file_name,
                     folder,
+                    track.stars.map(i64::from),
                     id,
                 ])?;
             }
@@ -227,7 +241,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT id, root_id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album,
                     album_artist, track_number, disc_number, duration_ms, year, genre, has_cover,
-                    has_lyrics, file_name, folder FROM tracks WHERE 1=1",
+                    has_lyrics, file_name, folder, stars FROM tracks WHERE 1=1",
         );
         let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -260,7 +274,8 @@ impl Database {
                     sql = String::from(
                         "SELECT t.id, t.root_id, t.path, t.cue_path, t.cue_index, t.start_ms, t.end_ms,
                                 t.title, t.artist, t.album, t.album_artist, t.track_number, t.disc_number,
-                                t.duration_ms, t.year, t.genre, t.has_cover, t.has_lyrics, t.file_name, t.folder
+                                t.duration_ms, t.year, t.genre, t.has_cover, t.has_lyrics, t.file_name, t.folder,
+                                t.stars
                          FROM playlist_tracks pt
                          JOIN tracks t ON t.id = pt.track_id
                          WHERE pt.playlist_id = ?",
@@ -318,7 +333,7 @@ impl Database {
     const TRACK_BY_ID: &'static str =
         "SELECT id, root_id, path, cue_path, cue_index, start_ms, end_ms, title, artist, album,
                         album_artist, track_number, disc_number, duration_ms, year, genre, has_cover,
-                        has_lyrics, file_name, folder FROM tracks WHERE id = ?1";
+                        has_lyrics, file_name, folder, stars FROM tracks WHERE id = ?1";
 
     pub fn track(&self, id: i64) -> Result<Option<Track>> {
         let mut track = self
@@ -476,6 +491,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_stars(&self, id: i64, stars: u8) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE tracks SET stars = ?2 WHERE id = ?1",
+            params![id, i64::from(stars)],
+        )?;
+        if changed == 0 {
+            return Err(Error::msg("找不到曲目"));
+        }
+        Ok(())
+    }
+
     pub fn delete_tracks(&self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for id in ids {
@@ -551,6 +577,21 @@ impl Database {
                 "lyrics_width" => {
                     settings.lyrics_width = row.1.parse().unwrap_or(settings.lyrics_width)
                 }
+                "repeat" => {
+                    settings.repeat = match row.1.as_str() {
+                        "all" => Repeat::All,
+                        "one" => Repeat::One,
+                        "shuffle" => Repeat::Shuffle,
+                        _ => Repeat::Off,
+                    }
+                }
+                "scheme" => {
+                    settings.scheme = if row.1 == "light" {
+                        crate::types::ColorScheme::Light
+                    } else {
+                        crate::types::ColorScheme::Dark
+                    }
+                }
                 _ => {}
             }
         }
@@ -571,6 +612,24 @@ impl Database {
             ("audio", serde_json::to_string(&settings.audio)?),
             ("sidebar_width", settings.sidebar_width.to_string()),
             ("lyrics_width", settings.lyrics_width.to_string()),
+            (
+                "repeat",
+                match settings.repeat {
+                    Repeat::All => "all",
+                    Repeat::One => "one",
+                    Repeat::Shuffle => "shuffle",
+                    Repeat::Off => "off",
+                }
+                .to_string(),
+            ),
+            (
+                "scheme",
+                match settings.scheme {
+                    ColorScheme::Light => "light",
+                    ColorScheme::Dark => "dark",
+                }
+                .to_string(),
+            ),
         ];
         let tx = self.conn.unchecked_transaction()?;
         for (key, value) in pairs {
@@ -651,6 +710,7 @@ fn map_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         has_lyrics: row.get::<_, i64>(17)? != 0,
         file_name: row.get(18)?,
         folder: row.get(19)?,
+        stars: row.get::<_, i64>(20)?.clamp(0, 5) as u8,
     })
 }
 

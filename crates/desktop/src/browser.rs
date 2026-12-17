@@ -14,6 +14,7 @@ pub enum Source {
     Album(String),
     Artist(String),
     Playlist(i64),
+    Liked,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,7 @@ impl Browser {
                 .iter()
                 .find(|p| p.id == *id)
                 .map_or("播放列表", |p| p.name.as_str()),
+            Source::Liked => "我喜欢",
         }
     }
     pub fn open(&mut self, source: Source) {
@@ -158,6 +160,7 @@ impl Browser {
                     }
                     Source::Album(name) => t.album == *name,
                     Source::Artist(name) => t.artist == *name,
+                    Source::Liked => t.stars == 5,
                     _ => true,
                 }
             }));

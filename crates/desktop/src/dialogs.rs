@@ -12,6 +12,21 @@ pub enum Dialog {
 }
 
 impl PlayerApp {
+    pub(crate) fn set_liked(&mut self, ids: Vec<i64>, liked: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        if self.readonly {
+            self.notice = Some((
+                "只读模式不能修改曲库或补全文件".into(),
+                true,
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        self.send(Cmd::Like(ids, liked));
+    }
+
     fn chosen(&self) -> Vec<i64> {
         self.view
             .rows
@@ -28,6 +43,17 @@ impl PlayerApp {
         ui.set_min_width(176.);
         if ui.button(format!("{}   播放", ph::PLAY)).clicked() {
             self.send(Cmd::Play(self.view.ids(), id));
+            ui.close();
+        }
+        if ui.button(format!("{}   喜欢", ph::HEART)).clicked() {
+            self.set_liked(self.chosen(), true);
+            ui.close();
+        }
+        if ui
+            .button(format!("{}   取消喜欢", ph::HEART_BREAK))
+            .clicked()
+        {
+            self.set_liked(self.chosen(), false);
             ui.close();
         }
         if self.readonly {
@@ -114,7 +140,9 @@ impl PlayerApp {
         {
             ui.weak("CUE 分轨不能单独修改文件");
         } else if ui
-            .button(RichText::new(format!("{}   从磁盘删除…", ph::TRASH)).color(DANGER))
+            .button(
+                RichText::new(format!("{}   从磁盘删除…", ph::TRASH)).color(crate::theme::danger()),
+            )
             .clicked()
         {
             let targets = self
@@ -179,14 +207,14 @@ impl PlayerApp {
                         && ((fields[3].is_empty() && track.track_number.is_none())
                             || fields[3].parse::<u32>().is_ok());
                     if !valid {
-                        ui.colored_label(DANGER, "标题不能为空，曲号需为非负整数");
+                        ui.colored_label(crate::theme::danger(), "标题不能为空，曲号需为非负整数");
                     }
                 }
                 Dialog::Delete(tracks) => {
                     danger = true;
                     valid = !tracks.is_empty();
                     ui.colored_label(
-                        DANGER,
+                        crate::theme::danger(),
                         format!(
                             "将永久删除 {} 个音频文件及其同名歌词，无法撤销。",
                             tracks.len()
@@ -203,10 +231,10 @@ impl PlayerApp {
             ui.horizontal(|ui| {
                 cancel = ui.button("取消").clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = Button::new(RichText::new(label).color(BG)).fill(if danger {
-                        DANGER
+                    let button = Button::new(RichText::new(label).color(bg())).fill(if danger {
+                        crate::theme::danger()
                     } else {
-                        MINT
+                        mint()
                     });
                     confirm = ui.add_enabled(valid, button).clicked();
                 });

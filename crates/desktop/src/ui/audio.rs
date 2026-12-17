@@ -49,7 +49,7 @@ impl PlayerApp {
                 if let Some(info) = &self.player.audio {
                     signal_info(ui, info);
                 } else {
-                    ui.colored_label(SUB, "开始播放后可查看音源和实际输出格式");
+                    ui.colored_label(muted(), "开始播放后可查看音源和实际输出格式");
                 }
                 ui.horizontal(|ui| {
                     ui.label("输出");
@@ -116,7 +116,7 @@ fn signal_info(ui: &mut Ui, info: &AudioInfo) {
     if let Some(kbps) = info.bitrate {
         source.push_str(&format!("  ·  {kbps} kbps"));
     }
-    ui.colored_label(MINT, source);
+    ui.colored_label(mint(), source);
     let conversion = if info.source_rate == info.output_rate {
         "同采样率"
     } else {
@@ -134,7 +134,7 @@ fn signal_info(ui: &mut Ui, info: &AudioInfo) {
         info.device
     ));
     if info.fallback {
-        ui.colored_label(DANGER, "所选设备或采样率不可用，已回退到上方实际输出。");
+        ui.colored_label(danger(), "所选设备或采样率不可用，已回退到上方实际输出。");
     }
 }
 
@@ -146,7 +146,7 @@ fn equalizer(ui: &mut Ui, fx: &mut Effects) {
             .on_hover_text("按近期信号能量近似匹配原音，切换音效试听");
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.colored_label(
-                if fx.enabled { MINT } else { SUB },
+                if fx.enabled { mint() } else { muted() },
                 if fx.enabled {
                     "音效开启 · 峰值保护"
                 } else {
@@ -162,10 +162,16 @@ fn equalizer(ui: &mut Ui, fx: &mut Effects) {
         let focus = ui
             .checkbox(&mut fx.bass_focus, "低频聚焦")
             .on_hover_text("收窄低频的左右差异，让低音更集中");
-        if (widen.changed() && fx.stereo_widen) || (focus.changed() && fx.bass_focus) {
+        let boost = ui
+            .checkbox(&mut fx.bass_boost, "低音增强")
+            .on_hover_text("提升 40–90 Hz 的下潜和力度，略收 250 Hz 的闷轰，并预留余量");
+        if (widen.changed() && fx.stereo_widen)
+            || (focus.changed() && fx.bass_focus)
+            || (boost.changed() && fx.bass_boost)
+        {
             fx.enabled = true;
         }
-        ui.small("仅对双声道音源生效");
+        ui.small("拓宽与聚焦仅对双声道生效");
     });
     ui.horizontal(|ui| {
         for preset in Preset::ALL {
@@ -192,7 +198,10 @@ fn equalizer(ui: &mut Ui, fx: &mut Effects) {
         for ((ui, gain), freq) in cols.iter_mut().zip(&mut bands).zip(FREQUENCIES) {
             ui.vertical_centered(|ui| {
                 ui.spacing_mut().slider_width = 110.;
-                ui.colored_label(if *gain == 0. { SUB } else { MINT }, format!("{gain:+.1}"));
+                ui.colored_label(
+                    if *gain == 0. { muted() } else { mint() },
+                    format!("{gain:+.1}"),
+                );
                 ui.add(
                     Slider::new(gain, -12.0..=12.0)
                         .vertical()

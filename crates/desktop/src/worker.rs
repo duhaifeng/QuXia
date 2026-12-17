@@ -23,6 +23,8 @@ pub enum Cmd {
     OutputDevices,
     Audio { settings: AudioSettings, save: bool },
     Settings(Settings),
+    Export(PathBuf),
+    Import(PathBuf),
     CreatePlaylist(String),
     AddTo(i64, Vec<i64>),
     RemoveFrom(i64, Vec<i64>),
@@ -31,6 +33,7 @@ pub enum Cmd {
     Move(Track, String),
     Delete(Vec<Track>),
     Enrich(Track),
+    Like(Vec<i64>, bool),
 }
 
 pub enum Event {
@@ -40,6 +43,7 @@ pub enum Event {
     OutputDevices(Vec<String>),
     Media(i64, Option<egui::ColorImage>, LyricsPayload),
     Info(String),
+    Metadata(String),
     Error(String),
 }
 
@@ -258,9 +262,16 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
                 if let Err(err) = lib.save_settings(&settings) {
                     events.send(Event::Error(err.to_string()));
                 } else {
+                    if let Err(err) = lib.set_repeat(settings.repeat) {
+                        events.send(Event::Error(err.to_string()));
+                    }
                     session.settings = settings;
                 }
                 events.send(Event::Settings(session.settings.clone()));
+                continue;
+            }
+            Some(Cmd::Export(path)) => {
+                let _ = jobs.send(Job::Command(Cmd::Export(path)));
                 continue;
             }
             Some(cmd) if readonly && !matches!(cmd, Cmd::Reload) => {

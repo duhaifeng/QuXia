@@ -1,9 +1,10 @@
 use crate::effects::{Effects, Processor};
 use crate::error::{Error, Result};
-use crate::types::{AudioInfo, AudioSettings, PlayerSnapshot, Track};
+use crate::types::{AudioInfo, AudioSettings, PlayerSnapshot, Repeat, Track};
 use rodio::{Decoder, Sink, Source};
 use std::collections::HashSet;
 use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ pub(crate) enum Command {
     Stop,
     Next,
     Prev,
+    Repeat(Repeat),
     Seek(u64),
     Volume(f32),
     Audio(AudioSettings, Sender<Result<()>>),
@@ -73,6 +75,9 @@ impl Player {
     }
     pub fn prev(&self) -> Result<()> {
         self.send(Command::Prev)
+    }
+    pub(crate) fn set_repeat(&self, repeat: Repeat) -> Result<()> {
+        self.send(Command::Repeat(repeat))
     }
     pub fn seek(&self, position_ms: u64) -> Result<()> {
         self.send(Command::Seek(position_ms))
@@ -126,6 +131,9 @@ struct AudioState {
     queue: Vec<Track>,
     index: Option<usize>,
     volume: f32,
+    repeat: Repeat,
+    history: Vec<usize>,
+    rng: u64,
     started_at_ms: u64,
 }
 
@@ -143,6 +151,12 @@ impl AudioState {
             queue: Vec::new(),
             index: None,
             volume: 0.85,
+            repeat: Repeat::Off,
+            history: Vec::new(),
+            rng: std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish()
+                | 1,
             started_at_ms: 0,
         }
     }
@@ -152,6 +166,7 @@ impl AudioState {
             Command::Play { tracks, index } => {
                 self.queue = tracks;
                 self.info = None;
+                self.history.clear();
                 self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
                 self.sink = None;
                 self.start_current(0, false);
@@ -159,6 +174,7 @@ impl AudioState {
             Command::Cue { track, offset_ms } => {
                 self.queue = vec![track];
                 self.info = None;
+                self.history.clear();
                 self.index = Some(0);
                 self.sink = None;
                 self.start_current(offset_ms, true);
@@ -177,6 +193,7 @@ impl AudioState {
                     (remaining, ids.contains(&self.queue[index].id))
                 });
                 self.queue.retain(|t| !ids.contains(&t.id));
+                self.history.clear();
                 if let Some((index, removed)) = current {
                     self.index = Some(index);
                     if removed {
@@ -217,6 +234,7 @@ impl AudioState {
             }
             Command::Next => self.skip(1),
             Command::Prev => self.skip(-1),
+            Command::Repeat(repeat) => self.repeat = repeat,
             Command::Seek(position_ms) => {
                 let paused = self.sink.as_ref().is_some_and(Sink::is_paused);
                 self.start_current(position_ms, paused);
@@ -272,7 +290,7 @@ impl AudioState {
             .map(|sink| sink.empty() && !sink.is_paused())
             .unwrap_or(false);
         if finished && self.index.is_some() {
-            self.skip(1);
+            self.finish();
         } else if self.output_failed.load(Ordering::Acquire) {
             if let Some(sink) = &self.sink {
                 self.start_current(self.position_ms(), sink.is_paused());
@@ -280,20 +298,68 @@ impl AudioState {
         }
     }
 
+    // 单曲循环在曲末重播。随机播放改去另一首。手动切歌仍离开当前曲目。
+    fn finish(&mut self) {
+        if self.repeat == Repeat::One {
+            self.start_current(0, false);
+        } else {
+            self.skip(1);
+        }
+    }
+
     fn skip(&mut self, delta: i32) {
         let Some(index) = self.index else { return };
+        let len = self.queue.len();
+        if len == 0 {
+            return;
+        }
+        if self.repeat == Repeat::Shuffle {
+            if delta < 0 {
+                let previous = self.history.pop().filter(|previous| *previous < len);
+                self.index = Some(previous.unwrap_or(index));
+                self.start_current(0, false);
+                return;
+            }
+            if len > 1 {
+                self.history.push(index);
+                if self.history.len() > 64 {
+                    self.history.remove(0);
+                }
+            }
+            self.index = Some(self.other_index(index, len));
+            self.start_current(0, false);
+            return;
+        }
         let next = index as i32 + delta;
+        if self.repeat == Repeat::All {
+            self.index = Some(next.rem_euclid(len as i32) as usize);
+            self.start_current(0, false);
+            return;
+        }
         if next < 0 {
             self.start_current(0, false);
             return;
         }
-        if next as usize >= self.queue.len() {
+        if next as usize >= len {
             self.sink = None;
             self.index = None;
             return;
         }
         self.index = Some(next as usize);
         self.start_current(0, false);
+    }
+
+    fn other_index(&mut self, current: usize, len: usize) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        let pick = (self.rng as usize) % (len - 1);
+        if pick >= current {
+            pick + 1
+        } else {
+            pick
+        }
     }
 
     fn start_current(&mut self, offset_ms: u64, paused: bool) {
@@ -551,15 +617,23 @@ mod tests {
         let mut settings = db.settings().unwrap();
         assert!(!settings.audio.effects.enabled);
         let old: Effects = serde_json::from_str(r#"{"enabled":true,"preset":"Vocal"}"#).unwrap();
-        assert!(old.enabled && !old.stereo_widen && !old.bass_focus);
+        assert!(old.enabled && !old.stereo_widen && !old.bass_focus && !old.bass_boost);
         settings.audio.rate = Some(48000);
         settings.audio.device = Some("USB 音箱".into());
         settings.audio.effects.enabled = true;
         settings.audio.effects.stereo_widen = true;
         settings.audio.effects.bass_focus = true;
+        settings.audio.effects.bass_boost = true;
         settings.audio.effects.bands[2] = -4.;
         db.save_settings(&settings).unwrap();
         assert_eq!(db.settings().unwrap().audio, settings.audio);
+        assert_eq!(db.settings().unwrap().repeat, Repeat::Off);
+        settings.repeat = Repeat::One;
+        db.save_settings(&settings).unwrap();
+        assert_eq!(db.settings().unwrap().repeat, Repeat::One);
+        settings.repeat = Repeat::Shuffle;
+        db.save_settings(&settings).unwrap();
+        assert_eq!(db.settings().unwrap().repeat, Repeat::Shuffle);
     }
 
     #[test]
@@ -836,7 +910,55 @@ mod tests {
             has_lyrics: false,
             file_name: "long.wav".into(),
             folder: path.parent().unwrap().to_string_lossy().into_owned(),
+            stars: 0,
         }
+    }
+
+    #[test]
+    fn repeat_wraps_the_queue_or_restarts_the_current_song() {
+        let mut state = queued();
+        state.index = Some(3);
+        state.handle(Command::Repeat(Repeat::All));
+        state.handle(Command::Next);
+        assert_eq!(state.index, Some(0));
+        state.handle(Command::Prev);
+        assert_eq!(state.index, Some(3));
+        state.sink = Some(Sink::new().0);
+        state.tick();
+        assert_eq!(state.index, Some(0));
+
+        state.handle(Command::Repeat(Repeat::One));
+        state.index = Some(1);
+        state.sink = Some(Sink::new().0);
+        state.tick();
+        assert_eq!(state.index, Some(1));
+
+        state.handle(Command::Repeat(Repeat::Off));
+        state.index = Some(3);
+        state.sink = Some(Sink::new().0);
+        state.tick();
+        assert_eq!(state.index, None);
+
+        state.handle(Command::Repeat(Repeat::Shuffle));
+        state.index = Some(0);
+        state.sink = None;
+        let before = state.index;
+        state.handle(Command::Next);
+        assert_ne!(state.index, before);
+        assert!(state.index.is_some_and(|index| index < 4));
+        state.handle(Command::Prev);
+        assert_eq!(state.index, before);
+        let mut seen = HashSet::new();
+        for _ in 0..12 {
+            state.handle(Command::Next);
+            seen.insert(state.index);
+        }
+        assert!(seen.len() > 1, "随机播放一直停在同一首");
+        state.queue.truncate(1);
+        state.index = Some(0);
+        state.history.clear();
+        state.handle(Command::Next);
+        assert_eq!(state.index, Some(0));
     }
 
     #[test]

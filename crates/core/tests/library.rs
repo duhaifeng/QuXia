@@ -422,3 +422,47 @@ fn playback_progress_is_kept_until_the_song_disappears() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn liking_writes_five_stars_and_cue_likes_survive_rescan() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    fs::create_dir_all(&music).unwrap();
+    let plain = music.join("plain.wav");
+    write_wav(&plain);
+    write_wav(&music.join("album.wav"));
+    fs::write(
+        music.join("album.cue"),
+        "TITLE \"Album\"\nFILE \"album.wav\" WAVE\nTRACK 01 AUDIO\nTITLE \"One\"\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nTITLE \"Two\"\nINDEX 01 00:05:00\n",
+    )
+    .unwrap();
+
+    let library = Library::open(dir.path().join("data")).unwrap();
+    library.add_root(music.to_str().unwrap()).unwrap();
+    let tracks = library.query_tracks(&TrackQuery::default()).unwrap();
+    let plain_id = tracks
+        .iter()
+        .find(|track| track.file_name == "plain.wav")
+        .unwrap()
+        .id;
+    let one_id = tracks.iter().find(|track| track.title == "One").unwrap().id;
+    let two_id = tracks.iter().find(|track| track.title == "Two").unwrap().id;
+
+    library.set_liked(plain_id, true).unwrap();
+    library.set_liked(one_id, true).unwrap();
+    let written = read_tags(&plain).unwrap();
+    assert_eq!(written.stars, 5);
+    assert!(written.stars_from_file);
+    assert_eq!(read_tags(&music.join("album.wav")).unwrap().stars, 0);
+
+    library.rescan_all().unwrap();
+    let tracks = library.query_tracks(&TrackQuery::default()).unwrap();
+    let stars = |id| tracks.iter().find(|track| track.id == id).unwrap().stars;
+    assert_eq!(stars(plain_id), 5);
+    assert_eq!(stars(one_id), 5);
+    assert_eq!(stars(two_id), 0);
+
+    library.set_liked(plain_id, false).unwrap();
+    assert_eq!(read_tags(&plain).unwrap().stars, 0);
+    assert_eq!(library.track(plain_id).unwrap().unwrap().stars, 0);
+}

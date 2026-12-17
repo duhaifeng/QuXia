@@ -48,6 +48,7 @@ pub struct Effects {
     pub match_level: bool,
     pub stereo_widen: bool,
     pub bass_focus: bool,
+    pub bass_boost: bool,
 }
 
 impl Effects {
@@ -122,11 +123,17 @@ impl Params {
         // 只依据应用音量估计补偿量，满音量时不改变预设曲线。
         let amount = (1. - volume) * effects.loudness;
         let contour = [5., 4., 2., 1., 0., 0., 0., 0.5, 1., 1.5];
+        // 只抬 40–90 Hz 的下潜和力度，压一点 250 Hz 的闷轰；预留余量少触发限幅。
+        let (bass, headroom) = if effects.bass_boost {
+            ([3., 4.5, 1., -1.5, 0., 0., 0., 0., 0., 0.], -6.)
+        } else {
+            ([0.; 10], 0.)
+        };
         Self {
             bands: std::array::from_fn(|i| {
-                Band::new(rate, FREQUENCIES[i], db[i] + amount * contour[i])
+                Band::new(rate, FREQUENCIES[i], db[i] + amount * contour[i] + bass[i])
             }),
-            preamp: 10f64.powf(f64::from(preamp) / 20.),
+            preamp: 10f64.powf(f64::from(preamp + headroom) / 20.),
             wet: if effects.enabled { 1. } else { 0. },
             volume: volume.into(),
             widen: if effects.stereo_widen { 0.2 } else { 0. },
@@ -289,7 +296,29 @@ mod tests {
         match_level: false,
         stereo_widen: false,
         bass_focus: false,
+        bass_boost: false,
     };
+
+    #[test]
+    fn bass_boost_lifts_low_bass_without_upper_bass_or_peaks() {
+        let probes = [40., 64., 250., 1000.];
+        let mut p = Processor::new(48000, 1, CUSTOM, 1.);
+        let flat = probes.map(|hz| gain(&mut p, hz));
+        let fx = Effects {
+            bass_boost: true,
+            ..CUSTOM
+        };
+        let mut p = Processor::new(48000, 1, fx, 1.);
+        let boosted = probes.map(|hz| gain(&mut p, hz));
+        let db: Vec<f32> = (0..4)
+            .map(|i| 20. * (boosted[i] / flat[i]).log10())
+            .collect();
+        assert!(db[0] - db[3] > 3.5, "{db:?}");
+        assert!(db[1] - db[3] > 4., "{db:?}");
+        assert!(db[2] - db[3] < 0.5, "{db:?}");
+        // 留出余量，常见低频峰值不必依赖限幅器，避免反复压缩造成拖尾。
+        assert!(boosted.iter().all(|&g| g <= 1.), "{boosted:?}");
+    }
 
     #[test]
     fn stereo_controls_shape_only_the_difference_in_their_band() {

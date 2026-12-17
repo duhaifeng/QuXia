@@ -1,41 +1,69 @@
 use super::*;
 use quxia_core::lyrics::current_line_index;
+use quxia_core::Repeat;
 
 impl PlayerApp {
     pub(super) fn transport(&mut self, ui: &mut Ui) {
         let r = ui.max_rect();
         let (y, w, c) = (r.top(), r.width(), r.center().x);
-        ui.painter().rect_filled(r, 0., PANEL);
-        ui.painter().hline(r.x_range(), y, Stroke::new(1_f32, LINE));
+        ui.painter().rect_filled(r, 0., panel());
+        ui.painter()
+            .hline(r.x_range(), y, Stroke::new(1_f32, line()));
         artwork(ui, rect(20., y + 16., 56., 56.), self.cover.as_ref());
         let track = self.playing_track.as_ref();
+        let like = track.map(|track| {
+            (
+                track.id,
+                track.stars,
+                track.cue_index.is_some() || !quxia_core::tags::file_can_store_rating(&track.path),
+            )
+        });
         let length = (w * 0.44).min(620.);
         let start = c - length / 2.;
         text(
             ui,
-            rect(90., y + 19., start - 103., 25.),
+            rect(90., y + 19., (start - 103.).max(0.), 25.),
             track.map_or("未在播放", |t| &t.title),
             15.,
-            TEXT,
+            ink(),
         );
         text(
             ui,
-            rect(90., y + 45., start - 103., 21.),
+            rect(90., y + 45., (start - 103.).max(0.), 21.),
             track.map_or("双击歌曲开始播放", |t| &t.artist),
             13.,
-            SUB,
+            muted(),
         );
+        let repeat = self.settings.repeat;
+        let (order, tip, on) = match repeat {
+            Repeat::One => (ph::REPEAT_ONCE, "单曲循环", true),
+            Repeat::All => (ph::REPEAT, "列表循环", true),
+            Repeat::Shuffle => (ph::SHUFFLE, "随机播放", true),
+            Repeat::Off => (ph::REPEAT, "顺序播放", false),
+        };
+        if icon(ui, pos2(c - 102., y + 30.), order, tip, on) {
+            self.settings.repeat = match repeat {
+                Repeat::Off => Repeat::All,
+                Repeat::All => Repeat::One,
+                Repeat::One => Repeat::Shuffle,
+                Repeat::Shuffle => Repeat::Off,
+            };
+            self.send(Cmd::Settings(self.settings.clone()));
+        }
         if icon(ui, pos2(c - 59., y + 30.), ph::SKIP_BACK, "上一首", false) {
             self.send(Cmd::Prev);
         }
-        if icon(
-            ui,
-            pos2(c + 59., y + 30.),
-            ph::SKIP_FORWARD,
-            "下一首",
-            false,
-        ) {
+        if icon(ui, pos2(c + 59., y + 30.), ph::SKIP_FORWARD, "下一首", false) {
             self.send(Cmd::Next);
+        }
+        if let Some((id, stars, local)) = like {
+            let liked = stars == 5;
+            let (response, color) =
+                icon_button(ui, pos2(c + 102., y + 30.), like_tip(stars, local), liked);
+            crate::theme::glyph(ui, response.rect, ph::HEART, 19., color, liked);
+            if response.clicked() {
+                self.set_liked(vec![id], !liked);
+            }
         }
         let circle = pos2(c, y + 30.);
         let play = ui
@@ -53,9 +81,9 @@ impl PlayerApp {
             circle,
             21.,
             if play.hovered() || play.has_focus() {
-                TEXT
+                ink()
             } else {
-                MINT
+                mint()
             },
         );
         if self.player.playing {
@@ -63,7 +91,7 @@ impl PlayerApp {
                 ui.painter().rect_filled(
                     Rect::from_center_size(circle + vec2(x, 0.), vec2(4.5, 16.)),
                     1.5,
-                    BG,
+                    bg(),
                 );
             }
         } else {
@@ -73,7 +101,7 @@ impl PlayerApp {
                     circle + vec2(10., 0.),
                     circle + vec2(-5., 9.),
                 ],
-                BG,
+                bg(),
                 Stroke::NONE,
             ));
         }
@@ -85,7 +113,7 @@ impl PlayerApp {
             .seek
             .unwrap_or(self.player.position_ms as f32 / total.max(1) as f32);
         let bar = rect(start + 48., y + 54., length - 96., 22.);
-        let (action, value) = scrubber(ui, bar, "seek", fraction, MINT);
+        let (action, value) = scrubber(ui, bar, "seek", fraction, mint());
         let ms = (value * total as f32) as u64;
         if total > 0 {
             if action.dragged() {
@@ -101,13 +129,19 @@ impl PlayerApp {
                 self.send(Cmd::Seek(ms));
             }
         }
-        center(ui, rect(start, y + 54., 40., 22.), &duration(ms), 12., SUB);
+        center(
+            ui,
+            rect(start, y + 54., 40., 22.),
+            &duration(ms),
+            12.,
+            muted(),
+        );
         center(
             ui,
             rect(start + length - 40., y + 54., 40., 22.),
             &duration(total),
             12.,
-            SUB,
+            muted(),
         );
         self.audio_button(ui, pos2(w - 218., y + 44.));
         let volume = self.player.volume;
@@ -130,7 +164,13 @@ impl PlayerApp {
             };
             self.send(Cmd::Volume(next));
         }
-        let (res, value) = scrubber(ui, rect(w - 158., y + 32., 82., 24.), "volume", volume, SUB);
+        let (res, value) = scrubber(
+            ui,
+            rect(w - 158., y + 32., 82., 24.),
+            "volume",
+            volume,
+            muted(),
+        );
         if res.dragged() || res.clicked() {
             self.player.volume = value;
             if res.clicked() {
@@ -166,10 +206,11 @@ impl PlayerApp {
     pub(super) fn details(&mut self, ui: &mut Ui) {
         let r = ui.max_rect();
         let (x, w, c) = (r.left(), r.width(), r.center().x);
-        ui.painter().rect_filled(r, 0., PANEL);
-        ui.painter().vline(x, r.y_range(), Stroke::new(1_f32, LINE));
-        center(ui, rect(x + 17., 14., 28., 32.), ph::WAVEFORM, 19., MINT);
-        text(ui, rect(x + 51., 14., 120., 32.), "正在播放", 14., TEXT);
+        ui.painter().rect_filled(r, 0., panel());
+        ui.painter()
+            .vline(x, r.y_range(), Stroke::new(1_f32, line()));
+        center(ui, rect(x + 17., 14., 28., 32.), ph::WAVEFORM, 19., mint());
+        text(ui, rect(x + 51., 14., 120., 32.), "正在播放", 14., ink());
         if icon(ui, pos2(r.right() - 31., 30.), ph::X, "收起正在播放", false) {
             self.settings.lyrics_visible = false;
             self.send(Cmd::Settings(self.settings.clone()));
@@ -184,7 +225,7 @@ impl PlayerApp {
             rect(x + 26., y, w - 52., 28.),
             track.map_or("选择一首歌", |t| &t.title),
             18.,
-            TEXT,
+            ink(),
         );
         text(
             ui,
@@ -197,12 +238,12 @@ impl PlayerApp {
                 }
             }),
             13.,
-            SUB,
+            muted(),
         );
         ui.painter().hline(
             (x + 25.)..=r.right() - 25.,
             y + 69.,
-            Stroke::new(1_f32, LINE),
+            Stroke::new(1_f32, line()),
         );
         let body = rect(x + 15., y + 84., w - 30., r.height() - y - 100.);
         let Some(lyrics) = self
@@ -215,7 +256,7 @@ impl PlayerApp {
                 rect(x, body.center().y - 42., w, 38.),
                 ph::TEXT_ALIGN_CENTER,
                 25.,
-                DIM,
+                dim(),
             );
             center(
                 ui,
@@ -226,7 +267,7 @@ impl PlayerApp {
                     "播放时在这里显示歌词"
                 },
                 13.,
-                DIM,
+                dim(),
             );
             return;
         };
@@ -254,7 +295,7 @@ impl PlayerApp {
                 ui.vertical_centered(|ui| {
                     ui.set_width(body.width() - 5.);
                     if lyrics.lines.is_empty() {
-                        ui.label(RichText::new(&lyrics.plain).size(14.).color(SUB));
+                        ui.label(RichText::new(&lyrics.plain).size(14.).color(muted()));
                     }
                     for (i, line) in lyrics.lines.iter().enumerate() {
                         let active = Some(i) == current;
@@ -262,7 +303,7 @@ impl PlayerApp {
                             Label::new(
                                 RichText::new(&line.text)
                                     .size(if active { 16. } else { 14. })
-                                    .color(if active { MINT } else { SUB }),
+                                    .color(if active { mint() } else { muted() }),
                             )
                             .wrap()
                             .sense(Sense::click()),
@@ -302,7 +343,7 @@ fn scrubber(ui: &mut Ui, r: Rect, key: &str, initial: f32, color: Color32) -> (R
     );
     if res.hovered() || res.dragged() || res.has_focus() {
         ui.painter()
-            .circle_filled(pos2(end, r.center().y), 5., TEXT);
+            .circle_filled(pos2(end, r.center().y), 5., ink());
     }
     (res, value)
 }

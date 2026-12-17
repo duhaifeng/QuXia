@@ -1,22 +1,142 @@
 use eframe::egui::*;
+use quxia_core::ColorScheme;
+use std::cell::Cell;
 use std::sync::Arc;
 
 // All dimensions use egui points; keep small icons and Chinese text readable at fractional DPI.
-pub const BG: Color32 = Color32::from_rgb(16, 20, 22);
-pub const PANEL: Color32 = Color32::from_rgb(25, 31, 34);
-pub const RAISED: Color32 = Color32::from_rgb(34, 42, 45);
-pub const LINE: Color32 = Color32::from_rgb(46, 54, 57);
-pub const TEXT: Color32 = Color32::from_rgb(241, 243, 238);
-pub const SUB: Color32 = Color32::from_rgb(162, 175, 173);
-pub const DIM: Color32 = Color32::from_rgb(131, 146, 146);
-pub const MINT: Color32 = Color32::from_rgb(114, 226, 186);
-pub const ACTIVE: Color32 = Color32::from_rgb(34, 60, 55);
-pub const SELECT: Color32 = Color32::from_rgb(43, 61, 73);
-pub const DANGER: Color32 = Color32::from_rgb(255, 142, 132);
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: Color32,
+    panel: Color32,
+    raised: Color32,
+    line: Color32,
+    text: Color32,
+    sub: Color32,
+    dim: Color32,
+    mint: Color32,
+    active: Color32,
+    selected: Color32,
+    danger: Color32,
+    edge: Color32,
+}
+
+const DARK: Palette = Palette {
+    bg: Color32::from_rgb(16, 20, 22),
+    panel: Color32::from_rgb(25, 31, 34),
+    raised: Color32::from_rgb(34, 42, 45),
+    line: Color32::from_rgb(46, 54, 57),
+    text: Color32::from_rgb(241, 243, 238),
+    sub: Color32::from_rgb(162, 175, 173),
+    dim: Color32::from_rgb(131, 146, 146),
+    mint: Color32::from_rgb(114, 226, 186),
+    active: Color32::from_rgb(34, 60, 55),
+    selected: Color32::from_rgb(43, 61, 73),
+    danger: Color32::from_rgb(255, 142, 132),
+    edge: Color32::from_rgba_unmultiplied_const(255, 255, 255, 18),
+};
+
+const LIGHT: Palette = Palette {
+    bg: Color32::from_rgb(236, 240, 238),
+    panel: Color32::from_rgb(248, 250, 249),
+    raised: Color32::from_rgb(226, 232, 229),
+    line: Color32::from_rgb(206, 214, 211),
+    text: Color32::from_rgb(28, 36, 34),
+    sub: Color32::from_rgb(78, 96, 92),
+    dim: Color32::from_rgb(118, 132, 128),
+    mint: Color32::from_rgb(15, 122, 90),
+    active: Color32::from_rgb(214, 236, 226),
+    selected: Color32::from_rgb(214, 226, 236),
+    danger: Color32::from_rgb(176, 48, 40),
+    edge: Color32::from_rgba_unmultiplied_const(0, 0, 0, 36),
+};
+
+// 唱片本体保持深色，浅色界面里才仍然看得出是一张唱片。
+const DISC: Color32 = Color32::from_rgb(16, 20, 22);
+
+thread_local! {
+    static CURRENT: Cell<Palette> = Cell::new(DARK);
+}
+
+fn current() -> Palette {
+    CURRENT.with(Cell::get)
+}
+
+pub fn bg() -> Color32 {
+    current().bg
+}
+pub fn panel() -> Color32 {
+    current().panel
+}
+pub fn raised() -> Color32 {
+    current().raised
+}
+pub fn line() -> Color32 {
+    current().line
+}
+pub fn ink() -> Color32 {
+    current().text
+}
+pub fn muted() -> Color32 {
+    current().sub
+}
+pub fn dim() -> Color32 {
+    current().dim
+}
+pub fn mint() -> Color32 {
+    current().mint
+}
+pub fn active_fill() -> Color32 {
+    current().active
+}
+pub fn selected_fill() -> Color32 {
+    current().selected
+}
+pub fn danger() -> Color32 {
+    current().danger
+}
+
+pub fn apply(ctx: &Context, scheme: ColorScheme) {
+    let palette = match scheme {
+        ColorScheme::Dark => DARK,
+        ColorScheme::Light => LIGHT,
+    };
+    CURRENT.with(|cell| cell.set(palette));
+    let mut visuals = match scheme {
+        ColorScheme::Dark => Visuals::dark(),
+        ColorScheme::Light => Visuals::light(),
+    };
+    visuals.override_text_color = Some(palette.text);
+    visuals.panel_fill = palette.bg;
+    visuals.window_fill = palette.panel;
+    visuals.extreme_bg_color = palette.bg;
+    visuals.faint_bg_color = palette.raised;
+    visuals.selection.bg_fill = palette.active;
+    visuals.selection.stroke = Stroke::new(1_f32, palette.mint);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1_f32, palette.text);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1_f32, palette.text);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1_f32, palette.text);
+    visuals.widgets.active.fg_stroke = Stroke::new(1_f32, palette.mint);
+    visuals.widgets.hovered.weak_bg_fill = palette.line;
+    visuals.widgets.inactive.weak_bg_fill = palette.raised;
+    visuals.widgets.active.weak_bg_fill = palette.active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1_f32, palette.mint);
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_stroke = Stroke::new(1_f32, palette.line);
+    ctx.set_visuals(visuals);
+}
 
 pub fn install(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts.font_data.insert(
+        "phosphor-fill".into(),
+        Arc::new(egui_phosphor::Variant::Fill.font_data()),
+    );
+    fonts.families.insert(
+        FontFamily::Name("phosphor-fill".into()),
+        vec!["phosphor-fill".into()],
+    );
     let paths = [
         ("/System/Library/Fonts/PingFang.ttc", 0),
         ("/System/Library/Fonts/STHeiti Light.ttc", 0),
@@ -50,21 +170,7 @@ pub fn install(ctx: &Context) {
         }
     }
     ctx.set_fonts(fonts);
-    let mut v = Visuals::dark();
-    v.override_text_color = Some(TEXT);
-    v.panel_fill = BG;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = BG;
-    v.faint_bg_color = RAISED;
-    v.selection.bg_fill = ACTIVE;
-    v.selection.stroke = Stroke::new(1.0_f32, MINT);
-    v.widgets.hovered.weak_bg_fill = LINE;
-    v.widgets.inactive.weak_bg_fill = RAISED;
-    v.widgets.active.weak_bg_fill = ACTIVE;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, MINT);
-    v.window_corner_radius = CornerRadius::same(12);
-    v.window_stroke = Stroke::new(1.0_f32, LINE);
-    ctx.set_visuals(v);
+    apply(ctx, ColorScheme::Dark);
     ctx.style_mut(|s| {
         s.text_styles
             .insert(TextStyle::Body, FontId::proportional(14.));
@@ -108,6 +214,17 @@ pub fn text(ui: &Ui, area: Rect, content: &str, size: f32, color: Color32) {
     );
 }
 
+pub fn glyph(ui: &Ui, area: Rect, content: &str, size: f32, color: Color32, fill: bool) {
+    let font = if fill {
+        FontId::new(size, FontFamily::Name("phosphor-fill".into()))
+    } else {
+        FontId::proportional(size)
+    };
+    ui.painter()
+        .with_clip_rect(area.intersect(ui.clip_rect()))
+        .text(area.center(), Align2::CENTER_CENTER, content, font, color);
+}
+
 pub fn center(ui: &Ui, area: Rect, content: &str, size: f32, color: Color32) {
     ui.painter()
         .with_clip_rect(area.intersect(ui.clip_rect()))
@@ -132,14 +249,14 @@ pub fn icon_button(ui: &mut Ui, at: Pos2, tip: &str, active: bool) -> (Response,
         .interact(r, ui.id().with(tip), Sense::click())
         .on_hover_text(tip);
     if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(r, 8., LINE);
+        ui.painter().rect_filled(r, 8., line());
     }
     let color = if active {
-        MINT
+        mint()
     } else if response.hovered() {
-        TEXT
+        ink()
     } else {
-        SUB
+        muted()
     };
     (response, color)
 }
@@ -177,7 +294,7 @@ pub fn artwork(ui: &Ui, r: Rect, cover: Option<&TextureHandle>) {
             w * 0.415,
             Color32::from_black_alpha(45),
         );
-        p.circle_filled(c, w * 0.41, BG);
+        p.circle_filled(c, w * 0.41, DISC);
         if w > 80. {
             for i in 0..18 {
                 p.circle_stroke(
@@ -202,14 +319,14 @@ pub fn artwork(ui: &Ui, r: Rect, cover: Option<&TextureHandle>) {
                 }
             }
         }
-        p.circle_filled(c, w * 0.145, MINT);
-        p.circle_stroke(c, w * 0.109, Stroke::new(1_f32, ACTIVE));
-        p.circle_filled(c, w * 0.025, BG);
+        p.circle_filled(c, w * 0.145, mint());
+        p.circle_stroke(c, w * 0.109, Stroke::new(1_f32, active_fill()));
+        p.circle_filled(c, w * 0.025, bg());
     }
     p.rect_stroke(
         r,
         radius,
-        Stroke::new(1_f32, Color32::from_white_alpha(18)),
+        Stroke::new(1_f32, current().edge),
         StrokeKind::Inside,
     );
 }

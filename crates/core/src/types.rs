@@ -44,6 +44,9 @@ pub struct Track {
     pub has_lyrics: bool,
     pub file_name: String,
     pub folder: String,
+    // 0 未评分，1–4 星心是空的，5 星才进入「我喜欢」。
+    #[serde(default)]
+    pub stars: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +144,24 @@ pub struct TrackQuery {
     pub desc: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+    Shuffle,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub auto_enrich: bool,
@@ -150,6 +171,10 @@ pub struct Settings {
     pub lyrics_width: f32,
     #[serde(default)]
     pub audio: AudioSettings,
+    #[serde(default)]
+    pub repeat: Repeat,
+    #[serde(default)]
+    pub scheme: ColorScheme,
 }
 
 impl Default for Settings {
@@ -161,6 +186,8 @@ impl Default for Settings {
             sidebar_width: 208.,
             lyrics_width: 281.,
             audio: AudioSettings::default(),
+            repeat: Repeat::Off,
+            scheme: ColorScheme::Dark,
         }
     }
 }

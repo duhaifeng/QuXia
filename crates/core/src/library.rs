@@ -6,6 +6,7 @@ use crate::lyrics::{parse_lrc, sidecar_candidates};
 use crate::playback::{Command, Player};
 use crate::scan::scan_root;
 use crate::tags::{folder_cover, read_tags, write_cover, write_lyrics_tag, write_tags};
+use crate::transfer::{self, Record};
 use crate::types::*;
 use std::fs;
 use std::io::Write;
@@ -25,6 +26,7 @@ impl Library {
         let settings = db.settings()?;
         player.set_volume(settings.volume)?;
         player.apply_audio(settings.audio)?;
+        player.set_repeat(settings.repeat)?;
         Ok(Self {
             db,
             data_dir,
@@ -124,6 +126,22 @@ impl Library {
 
     pub fn remove_from_playlist(&self, playlist_id: i64, track_ids: &[i64]) -> Result<()> {
         self.db.remove_from_playlist(playlist_id, track_ids)
+    }
+
+    // 先写文件里的 5 星或清掉评分，成功后再改索引。CUE 和写不进评分的格式只改索引。
+    pub fn set_liked(&self, track_id: i64, liked: bool) -> Result<()> {
+        let track = self
+            .db
+            .track(track_id)?
+            .ok_or_else(|| Error::msg("找不到曲目"))?;
+        let stars = if liked { 5 } else { 0 };
+        if track.cue_index.is_none() && track.stars != stars {
+            crate::tags::write_rating(Path::new(&track.path), liked)?;
+        }
+        if track.stars != stars {
+            self.db.set_stars(track_id, stars)?;
+        }
+        Ok(())
     }
 
     pub fn restore_playback(&self) -> Result<PlayerSnapshot> {
@@ -407,12 +425,156 @@ impl Library {
         self.db.save_settings(settings)
     }
 
+    pub fn set_repeat(&self, repeat: Repeat) -> Result<()> {
+        self.player.set_repeat(repeat)
+    }
+
     pub fn apply_audio(&self, settings: AudioSettings) -> Result<()> {
         self.player.apply_audio(settings)
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn export_metadata(&self, path: &Path) -> Result<crate::transfer::ExportReport> {
+        let tracks = self.query_tracks(&TrackQuery::default())?;
+        let mut records = Vec::with_capacity(tracks.len());
+        for track in &tracks {
+            records.push(Record {
+                artist: track.artist.clone(),
+                title: track.title.clone(),
+                album: track.album.clone(),
+                album_artist: track.album_artist.clone(),
+                track_number: track.track_number,
+                disc_number: track.disc_number,
+                year: track.year,
+                genre: track.genre.clone(),
+                duration_ms: track.duration_ms,
+                lyrics: lyrics_text(&self.lyrics_for(track.id)?),
+                cover: self.cover_bytes(track.id)?,
+            });
+        }
+        let count = records.len();
+        transfer::write_package(path, &records)?;
+        Ok(crate::transfer::ExportReport { tracks: count })
+    }
+
+    pub fn import_metadata(&self, path: &Path) -> Result<crate::transfer::ImportReport> {
+        let records = transfer::read_package(path)?;
+        let tracks = self.query_tracks(&TrackQuery::default())?;
+        let pairs = transfer::unique_pairs(&records, &tracks);
+        let mut report = crate::transfer::ImportReport {
+            skipped: records.len() - pairs.len(),
+            ..crate::transfer::ImportReport::default()
+        };
+        for (record_index, track_index) in pairs {
+            match self.fill_from_package(&tracks[track_index], &records[record_index]) {
+                Ok(true) => report.filled += 1,
+                Ok(false) => report.unchanged += 1,
+                Err(err) => {
+                    if report.first_error.is_none() {
+                        report.first_error = Some(err.to_string());
+                    }
+                    report.failed += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    // CUE 分轨和整轨共用一个音频文件，只把歌词放进曲库缓存，不写标签和封面。
+    fn fill_from_package(&self, snapshot: &Track, record: &Record) -> Result<bool> {
+        let mut track = self
+            .db
+            .track(snapshot.id)?
+            .ok_or_else(|| Error::msg("曲目已不在曲库中"))?;
+        let mut changed = false;
+        if track.cue_index.is_none() {
+            files::refresh_track_from_disk(&mut track)?;
+            let take = |current: &str, incoming: &str| {
+                (current.trim().is_empty() && !incoming.trim().is_empty())
+                    .then(|| incoming.to_string())
+            };
+            let edit = TagEdit {
+                title: take(&track.title, &record.title),
+                artist: take(&track.artist, &record.artist),
+                album: take(&track.album, &record.album),
+                album_artist: take(&track.album_artist, &record.album_artist),
+                track_number: track
+                    .track_number
+                    .is_none()
+                    .then_some(record.track_number)
+                    .flatten(),
+                disc_number: track
+                    .disc_number
+                    .is_none()
+                    .then_some(record.disc_number)
+                    .flatten(),
+                year: track.year.is_none().then_some(record.year).flatten(),
+                genre: take(&track.genre, &record.genre),
+            };
+            if edit.title.is_some()
+                || edit.artist.is_some()
+                || edit.album.is_some()
+                || edit.album_artist.is_some()
+                || edit.track_number.is_some()
+                || edit.disc_number.is_some()
+                || edit.year.is_some()
+                || edit.genre.is_some()
+            {
+                write_tags(Path::new(&track.path), &edit)?;
+                if let Some(title) = edit.title {
+                    track.title = title;
+                }
+                if let Some(artist) = edit.artist {
+                    track.artist = artist;
+                }
+                if let Some(album) = edit.album {
+                    track.album = album;
+                }
+                if let Some(album_artist) = edit.album_artist {
+                    track.album_artist = album_artist;
+                }
+                if let Some(track_number) = edit.track_number {
+                    track.track_number = Some(track_number);
+                }
+                if let Some(disc_number) = edit.disc_number {
+                    track.disc_number = Some(disc_number);
+                }
+                if let Some(year) = edit.year {
+                    track.year = Some(year);
+                }
+                if let Some(genre) = edit.genre {
+                    track.genre = genre;
+                }
+                changed = true;
+            }
+            if self.cover_bytes(track.id)?.is_none() {
+                if let Some(bytes) = record.cover.as_ref().filter(|bytes| !bytes.is_empty()) {
+                    write_cover(Path::new(&track.path), bytes)?;
+                    track.has_cover = true;
+                    changed = true;
+                }
+            }
+        }
+        let existing = self.lyrics_for(track.id)?;
+        let has_lyrics = !existing.plain.trim().is_empty() || !existing.lines.is_empty();
+        if !has_lyrics {
+            if let Some(text) = record
+                .lyrics
+                .as_ref()
+                .filter(|text| !text.trim().is_empty())
+            {
+                self.store_lyrics(&track, text, "archive")?;
+                track.has_lyrics = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.db.update_track_meta(&track)?;
+        }
+        Ok(changed)
     }
 
     fn local_lyrics(&self, track: &Track) -> Result<Option<LyricsPayload>> {
@@ -459,6 +621,28 @@ fn facts_of(track: &Track) -> TrackFacts {
         },
         duration_ms: Some(track.duration_ms),
     }
+}
+
+fn lyrics_text(payload: &LyricsPayload) -> Option<String> {
+    if !payload.plain.trim().is_empty() {
+        return Some(payload.plain.clone());
+    }
+    if payload.lines.is_empty() {
+        return None;
+    }
+    Some(
+        payload
+            .lines
+            .iter()
+            .map(|line| {
+                let minutes = line.time_ms / 60_000;
+                let seconds = (line.time_ms % 60_000) / 1000;
+                let hundredths = (line.time_ms % 1000) / 10;
+                format!("[{minutes:02}:{seconds:02}.{hundredths:02}]{}", line.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 fn payload_from_text(source: &str, text: &str) -> LyricsPayload {

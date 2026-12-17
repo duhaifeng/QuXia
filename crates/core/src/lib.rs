@@ -11,9 +11,11 @@ pub mod names;
 pub mod playback;
 pub mod scan;
 pub mod tags;
+mod transfer;
 pub mod types;
 pub mod watch;
 
 pub use error::{Error, Result};
 pub use library::Library;
+pub use transfer::{ExportReport, ImportReport};
 pub use types::*;

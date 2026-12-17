@@ -120,6 +120,44 @@ fn handle(
         }
         Job::Command(Cmd::AddTo(id, tracks)) => db.add_to_playlist(id, &tracks)?,
         Job::Command(Cmd::RemoveFrom(id, tracks)) => db.remove_from_playlist(id, &tracks)?,
+        Job::Command(Cmd::Export(path)) => {
+            let report = shared.lock().unwrap().library.export_metadata(&path)?;
+            events.send(Event::Metadata(format!("已导出 {} 首", report.tracks)));
+            return Ok(false);
+        }
+        Job::Command(Cmd::Import(path)) => {
+            let report = shared.lock().unwrap().library.import_metadata(&path)?;
+            let mut text = format!(
+                "已补上 {} 首，未改 {} 首，跳过 {} 首，失败 {} 首",
+                report.filled, report.unchanged, report.skipped, report.failed
+            );
+            if let Some(err) = &report.first_error {
+                text.push('：');
+                text.push_str(err);
+            }
+            events.send(Event::Metadata(text));
+            return Ok(report.filled > 0 || report.failed > 0);
+        }
+        Job::Command(Cmd::Like(ids, liked)) => {
+            let failed = {
+                let session = shared.lock().unwrap();
+                let mut failed = Vec::new();
+                for id in &ids {
+                    if let Err(err) = session.library.set_liked(*id, liked) {
+                        failed.push(err.to_string());
+                    }
+                }
+                failed
+            };
+            if let Some(msg) = failed.first() {
+                let text = if failed.len() == 1 {
+                    format!("没能更新喜欢：{msg}")
+                } else {
+                    format!("{} 首没能更新喜欢：{msg}", failed.len())
+                };
+                events.send(Event::Error(text));
+            }
+        }
         job => {
             let mut session = shared.lock().unwrap();
             let lib = &session.library;
