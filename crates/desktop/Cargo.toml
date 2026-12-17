@@ -17,4 +17,5 @@ rfd = "0.17.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # eframe 关掉了 winit 默认特性，Wayland 会落到 sctk fallback 标题栏：按钮不是系统样式，双击也不能最大化。
-winit = "0.30.13"
+# 默认标题渲染只用标题栏字体的一个文件。Cantarell 没有汉字，会画成方框；crossfont 会回退到中文字体。
+winit = { version = "0.30.13", features = ["wayland-csd-adwaita-crossfont"] }

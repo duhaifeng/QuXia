@@ -126,6 +126,23 @@ impl Library {
         self.db.remove_from_playlist(playlist_id, track_ids)
     }
 
+    pub fn restore_playback(&self) -> Result<PlayerSnapshot> {
+        let Some((id, position_ms)) = self.db.playback()? else {
+            return self.player.snapshot();
+        };
+        let Some(track) = self.db.track(id)? else {
+            self.db.save_playback(None, 0)?;
+            return self.player.snapshot();
+        };
+        let position_ms = position_ms.min(track.duration_ms.saturating_sub(1));
+        self.player.cue(track, position_ms)?;
+        self.player.snapshot()
+    }
+
+    pub fn save_playback(&self, track_id: i64, position_ms: u64) -> Result<()> {
+        self.db.save_playback(Some(track_id), position_ms)
+    }
+
     pub fn play_tracks(&self, ids: &[i64], start_id: Option<i64>) -> Result<PlayerSnapshot> {
         let tracks = self.db.queue_tracks(ids)?;
         if tracks.is_empty() {

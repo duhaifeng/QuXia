@@ -583,6 +583,49 @@ impl Database {
         tx.commit()?;
         Ok(())
     }
+
+    pub fn playback(&self) -> Result<Option<(i64, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value FROM settings WHERE key IN ('playback_track', 'playback_position_ms')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut track = None;
+        let mut position_ms = 0;
+        for row in rows {
+            let (key, value) = row?;
+            match key.as_str() {
+                "playback_track" => track = value.parse().ok(),
+                "playback_position_ms" => position_ms = value.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        Ok(track.map(|id| (id, position_ms)))
+    }
+
+    pub fn save_playback(&self, track_id: Option<i64>, position_ms: u64) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if let Some(id) = track_id {
+            for (key, value) in [
+                ("playback_track", id.to_string()),
+                ("playback_position_ms", position_ms.to_string()),
+            ] {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![key, value],
+                )?;
+            }
+        } else {
+            tx.execute(
+                "DELETE FROM settings WHERE key IN ('playback_track', 'playback_position_ms')",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn map_track(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {

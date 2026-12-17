@@ -15,18 +15,117 @@ impl FileVersion {
         Some(Self {
             #[cfg(unix)]
             node: (meta.dev(), meta.ino()),
+            #[cfg(unix)]
+            origin: read_origin(Path::new(path), (meta.dev(), meta.ino())),
             created: meta.created().ok(),
             modified: meta.modified().ok()?,
             len: meta.len(),
         })
     }
 
+    /// 改名之前记下这首文件的身份。改名会换成新 inode，调用方再 `remember`。
+    pub(crate) fn predecessor(path: &Path) -> Option<(u64, u64)> {
+        #[cfg(unix)]
+        {
+            let node = node_of(path)?;
+            Some(read_origin(path, node).unwrap_or(node))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    /// 把 `origin` 记到换过 inode 的文件旁边。旁路文件里的 inode 必须和现在的文件一致才算数。
+    pub(crate) fn remember(path: &Path, origin: (u64, u64)) {
+        #[cfg(unix)]
+        {
+            let Some(node) = node_of(path) else {
+                return;
+            };
+            let Some(dest) = identity_path(path) else {
+                return;
+            };
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&node.0.to_le_bytes());
+            bytes[8..16].copy_from_slice(&node.1.to_le_bytes());
+            bytes[16..24].copy_from_slice(&origin.0.to_le_bytes());
+            bytes[24..].copy_from_slice(&origin.1.to_le_bytes());
+            let _ = fs::write(dest, bytes);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (path, origin);
+        }
+    }
+
     pub(crate) fn same_file(self, other: Self) -> bool {
         #[cfg(unix)]
-        if self.node != other.node {
-            return false;
+        {
+            if self.node == other.node {
+                return self.created == other.created;
+            }
+            // 自己改标签换过 inode，或两次改写都从同一首接过来。
+            return self.origin == Some(other.node)
+                || (self.origin.is_some() && self.origin == other.origin);
         }
-        self.created == other.created
+        #[cfg(not(unix))]
+        {
+            self.created == other.created
+        }
+    }
+}
+
+#[cfg(unix)]
+fn node_of(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn read_origin(path: &Path, node: (u64, u64)) -> Option<(u64, u64)> {
+    let bytes = fs::read(identity_path(path)?).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let current = (
+        u64::from_le_bytes(bytes[..8].try_into().ok()?),
+        u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+    );
+    if current != node {
+        return None;
+    }
+    Some((
+        u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        u64::from_le_bytes(bytes[24..].try_into().ok()?),
+    ))
+}
+
+fn identity_path(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let mut hidden = std::ffi::OsString::from(".");
+    hidden.push(name);
+    hidden.push(".quxia-id");
+    Some(path.with_file_name(hidden))
+}
+
+fn move_identity(from: &Path, to: &Path) {
+    let (Some(src), Some(dest)) = (identity_path(from), identity_path(to)) else {
+        return;
+    };
+    if src.is_file() && !dest.exists() {
+        let _ = fs::rename(src, dest);
+    }
+}
+
+fn remove_identity(path: &Path) {
+    if let Some(src) = identity_path(path) {
+        let _ = fs::remove_file(src);
     }
 }
 
@@ -55,6 +154,7 @@ pub fn rename_track(track: &Track, new_file_name: &str) -> Result<PathBuf> {
     }
     fs::rename(&src, &dest)?;
     rename_sidecar(&src, &dest);
+    move_identity(&src, &dest);
     Ok(dest)
 }
 
@@ -72,6 +172,7 @@ pub fn move_track(track: &Track, dest_dir: &Path) -> Result<PathBuf> {
     }
     fs::rename(&src, &dest)?;
     rename_sidecar(&src, &dest);
+    move_identity(&src, &dest);
     Ok(dest)
 }
 
@@ -83,6 +184,7 @@ pub fn delete_track_file(track: &Track) -> Result<()> {
     if path.exists() {
         fs::remove_file(path)?;
     }
+    remove_identity(path);
     for sidecar in crate::lyrics::sidecar_candidates(path) {
         if sidecar.exists() {
             let _ = fs::remove_file(sidecar);

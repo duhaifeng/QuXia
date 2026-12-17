@@ -46,6 +46,8 @@ pub struct Effects {
     pub preamp: f32,
     pub loudness: f32,
     pub match_level: bool,
+    pub stereo_widen: bool,
+    pub bass_focus: bool,
 }
 
 impl Effects {
@@ -108,6 +110,8 @@ struct Params {
     preamp: f64,
     wet: f64,
     volume: f64,
+    widen: f64,
+    focus: f64,
 }
 
 impl Params {
@@ -125,6 +129,8 @@ impl Params {
             preamp: 10f64.powf(f64::from(preamp) / 20.),
             wet: if effects.enabled { 1. } else { 0. },
             volume: volume.into(),
+            widen: if effects.stereo_widen { 0.2 } else { 0. },
+            focus: if effects.bass_focus { 0.5 } else { 0. },
         }
     }
 
@@ -132,6 +138,8 @@ impl Params {
         self.wet += (target.wet - self.wet) * fraction;
         self.volume += (target.volume - self.volume) * fraction;
         self.preamp += (target.preamp - self.preamp) * fraction;
+        self.widen += (target.widen - self.widen) * fraction;
+        self.focus += (target.focus - self.focus) * fraction;
         for (b, t) in self.bands.iter_mut().zip(&target.bands) {
             b.a1 += (t.a1 - b.a1) * fraction;
             b.a2 += (t.a2 - b.a2) * fraction;
@@ -146,6 +154,8 @@ pub(crate) struct Processor {
     target: Params,
     remaining: u32,
     delays: Vec<[[f64; 2]; 10]>,
+    side_filter: f64,
+    side_state: f64,
     match_level: bool,
     dry_energy: f64,
     wet_energy: f64,
@@ -159,12 +169,16 @@ impl Processor {
     pub(crate) fn new(rate: u32, channels: u16, effects: Effects, volume: f32) -> Self {
         let rate = f64::from(rate.max(1));
         let current = Params::new(rate, effects, volume);
+        // 150 Hz 一阶互补分频，极低采样率下截止频率仍须低于奈奎斯特频率。
+        let g = (std::f64::consts::PI * (150. / rate).min(0.45)).tan();
         Self {
             rate,
             current,
             target: current,
             remaining: 0,
             delays: vec![[[0.; 2]; 10]; usize::from(channels)],
+            side_filter: g / (1. + g),
+            side_state: 0.,
             match_level: effects.match_level,
             dry_energy: 0.,
             wet_energy: 0.,
@@ -200,6 +214,19 @@ impl Processor {
         }
 
         let params = &self.current;
+        // 只调整立体声差分，等量反向加回，保留中置信号。原始输入仍用于旁路和等响比较。
+        let mut side_delta = 0.;
+        if frame.len() == 2 && params.wet > 0. && (params.widen > 0. || params.focus > 0.) {
+            let left = f64::from(finite(frame[0])).clamp(-32., 32.);
+            let right = f64::from(finite(frame[1])).clamp(-32., 32.);
+            let side = (left - right) * 0.5;
+            let step = (side - self.side_state) * self.side_filter;
+            let low = self.side_state + step;
+            self.side_state = low + step;
+            side_delta = (side - low) * params.widen - low * params.focus;
+        } else {
+            self.side_state = 0.;
+        }
         let (mut dry_energy, mut wet_energy) = (0., 0.);
         let mut peak = 0f32;
         for (i, sample) in frame.iter_mut().enumerate() {
@@ -208,7 +235,7 @@ impl Processor {
             if params.wet > 0. && i < self.delays.len() {
                 // 不允许损坏的浮点输入在递归滤波器和能量估计中长期残留。
                 let input = dry.clamp(-32., 32.);
-                let mut wet = input;
+                let mut wet = input + if i == 0 { side_delta } else { -side_delta };
                 for (b, state) in params.bands.iter().zip(&mut self.delays[i]) {
                     let [s1, s2] = *state;
                     let s = wet - b.a1 * s1 - b.a2 * s2;
@@ -260,7 +287,88 @@ mod tests {
         preamp: 0.,
         loudness: 0.,
         match_level: false,
+        stereo_widen: false,
+        bass_focus: false,
     };
+
+    #[test]
+    fn stereo_controls_shape_only_the_difference_in_their_band() {
+        for rate in [44100, 48000, 96000] {
+            for (wide, focus) in [(true, false), (false, true), (true, true)] {
+                let fx = Effects {
+                    stereo_widen: wide,
+                    bass_focus: focus,
+                    ..CUSTOM
+                };
+                for hz in [40., 3000.] {
+                    let mut p = Processor::new(rate, 2, fx, 1.);
+                    let mut energy = 0.;
+                    for i in 0..rate / 5 {
+                        let side =
+                            0.1 * (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin();
+                        let mut frame = [0.2 + side, 0.2 - side];
+                        p.process(&mut frame);
+                        assert!((frame[0] + frame[1] - 0.4).abs() < 1e-6);
+                        if i >= rate / 10 {
+                            energy += ((frame[0] - frame[1]) * 0.5).powi(2);
+                        }
+                    }
+                    let gain = (energy / (rate as f32 / 10. * 0.005)).sqrt();
+                    let expected = if hz == 40. && focus {
+                        0.56
+                    } else if hz == 3000. && wide {
+                        1.2
+                    } else {
+                        1.
+                    };
+                    assert!((gain - expected).abs() < 0.04, "{rate} Hz, {hz} Hz: {gain}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stereo_switches_ramp_and_bypass_without_changing_other_channel_layouts() {
+        let spatial = Effects {
+            stereo_widen: true,
+            bass_focus: true,
+            ..CUSTOM
+        };
+        for channels in [1, 6] {
+            let mut p = Processor::new(48000, channels, spatial, 1.);
+            let mut frame = vec![0.; channels.into()];
+            frame[0] = 0.25;
+            let original = frame.clone();
+            p.process(&mut frame);
+            assert_eq!(frame, original);
+        }
+        let mut p = Processor::new(48000, 2, CUSTOM, 1.);
+        let input = [0.25, -0.25];
+        let mut prev = input[0];
+        for settings in [
+            spatial,
+            CUSTOM,
+            spatial,
+            Effects {
+                enabled: false,
+                ..spatial
+            },
+        ] {
+            p.update(settings, 1.);
+            for _ in 0..960 {
+                let mut frame = input;
+                p.process(&mut frame);
+                assert!((frame[0] - prev).abs() < 0.001);
+                assert_eq!(frame[0], -frame[1]);
+                prev = frame[0];
+            }
+            if settings.enabled && settings.bass_focus {
+                assert!((prev - 0.125).abs() < 1e-5);
+            } else {
+                assert_eq!(prev, input[0]);
+            }
+        }
+    }
 
     #[test]
     fn presets_preserve_custom_controls() {

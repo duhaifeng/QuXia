@@ -20,12 +20,14 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180., 760.])
             .with_min_inner_size([820., 540.])
+            .with_title("曲匣")
             .with_icon(icon)
             .with_app_id("quxia"),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native(
+    let mut playback_worker = None;
+    let result = eframe::run_native(
         "QuXia",
         options,
         Box::new(|cc| {
@@ -34,10 +36,18 @@ fn main() -> eframe::Result {
                 .map(Into::into)
                 .unwrap_or_else(Library::default_data_dir);
             let readonly = std::env::var("QUXIA_READ_ONLY").as_deref() == Ok("1");
-            let (tx, rx) = worker::start(cc.egui_ctx.clone(), dir, readonly);
+            let (tx, rx, worker) = worker::start(cc.egui_ctx.clone(), dir, readonly);
+            playback_worker = Some(worker);
             Ok(Box::new(PlayerApp::new(tx, rx, readonly)))
         }),
-    )
+    );
+    // 窗口释放命令发送端后，播放线程才会写入最后的进度。
+    if let Some(worker) = playback_worker {
+        if worker.join().is_err() {
+            eprintln!("[播放] 播放线程异常退出");
+        }
+    }
+    result
 }
 
 struct PlayerApp {
@@ -298,30 +308,49 @@ mod tests {
                 app.audio_panel(ctx);
             })
         };
-        let pos = egui::pos2(690., 470.);
+        let pos = egui::pos2(602., 496.);
         for pressed in [None, Some(true), Some(false)] {
             paint(&mut app, pos, pressed);
         }
         assert!(app.audio_open);
         assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
-        let output = paint(&mut app, pos, None);
-        let vocal = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text() == "人声" => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .expect("应能看到人声预设");
-        for pressed in [None, Some(true), Some(false)] {
-            paint(&mut app, vocal, pressed);
+        for (label, enabled, wide, focus) in [
+            ("人声", true, false, false),
+            ("声场拓宽", true, true, false),
+            ("低频聚焦", true, true, true),
+            ("启用音效", false, true, true),
+            ("声场拓宽", false, false, true),
+            ("声场拓宽", true, true, true),
+        ] {
+            let output = paint(&mut app, pos, None);
+            let at = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("最小窗口应显示{label}"));
+            for pressed in [None, Some(true), Some(false)] {
+                paint(&mut app, at, pressed);
+            }
+            let Ok(Cmd::Audio {
+                settings,
+                save: true,
+            }) = commands.try_recv()
+            else {
+                panic!("点击{label}后应保存音效");
+            };
+            let fx = settings.effects;
+            assert_eq!(fx.preset, quxia_core::effects::Preset::Vocal);
+            assert_eq!(
+                (fx.enabled, fx.stereo_widen, fx.bass_focus),
+                (enabled, wide, focus),
+                "{label}"
+            );
         }
-        assert!(
-            matches!(commands.try_recv(), Ok(Cmd::Audio { settings, save: true })
-            if settings.effects.enabled && settings.effects.preset == quxia_core::effects::Preset::Vocal)
-        );
     }
 
     #[test]
@@ -600,5 +629,81 @@ mod tests {
         assert_eq!(view.ids(), vec![2]);
         view.open(Source::Playlist(9));
         assert_eq!(view.ids(), vec![2, 1]);
+    }
+
+    #[test]
+    fn locating_the_playing_song_scrolls_to_its_row() {
+        let mut view = Browser::default();
+        view.replace(Catalog {
+            tracks: vec![song(1, "a"), song(2, "b"), song(3, "c")],
+            ..Catalog::default()
+        });
+        view.open(Source::Album("Blue".into()));
+        view.search = "没有".into();
+        view.filter();
+        assert!(view.rows.is_empty());
+        assert_eq!(view.reveal(2), Some(1));
+        assert!(matches!(view.source, Source::Album(_)));
+        assert!(view.search.is_empty());
+        view.open(Source::Folder(1, "/elsewhere".into()));
+        assert_eq!(view.reveal(2), Some(1));
+        assert!(matches!(view.source, Source::All));
+        assert_eq!(view.reveal(99), None);
+        assert_eq!(ui::row_offset(0, 200., 10), 0.);
+        assert!((ui::row_offset(8, 200., 20) - 189.).abs() < 0.1);
+        assert_eq!(ui::row_offset(39, 100., 40), 40. * 34. - 100.);
+    }
+
+    #[test]
+    fn locate_button_jumps_to_the_list_that_contains_the_playing_song() {
+        use egui::{pos2, vec2, Context, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        let ctx = Context::default();
+        let (tx, _commands) = std::sync::mpsc::channel();
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, true);
+        app.loading = false;
+        app.tab = 1;
+        app.view.replace(Catalog {
+            tracks: vec![song(1, "a"), song(2, "b"), song(3, "c")],
+            ..Catalog::default()
+        });
+        app.view.open(Source::Folder(1, "/elsewhere".into()));
+        app.player.track_id = Some(2);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.));
+        let paint = |app: &mut PlayerApp, input: RawInput| {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+            });
+        };
+        let at = pos2(845., 631.);
+        paint(
+            &mut app,
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+        );
+        for (frame, pressed) in [(1, None), (2, Some(true)), (3, Some(false))] {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.05),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(at));
+            if let Some(pressed) = pressed {
+                input.events.push(egui::Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::default(),
+                });
+            }
+            paint(&mut app, input);
+        }
+        assert!(matches!(app.view.source, Source::All));
+        assert_eq!(app.tab, 0);
+        assert!(app.view.ids().contains(&2));
     }
 }

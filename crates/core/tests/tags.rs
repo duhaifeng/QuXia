@@ -1,6 +1,8 @@
 use quxia_core::scan::scan_root;
-use quxia_core::tags::read_tags;
+use quxia_core::tags::{read_tags, write_tags};
+use quxia_core::TagEdit;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use tempfile::tempdir;
 
@@ -246,6 +248,79 @@ fn scan_uses_repaired_tag_text() {
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].title, "寂静山林");
     assert_eq!(tracks[0].artist, "班得瑞");
+}
+
+#[test]
+fn writing_tags_leaves_the_open_playback_file_unchanged() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("playing.mp3");
+    write_mp3(
+        &path,
+        &id3v2(&[text_frame(b"TIT2", 3, "旧标题".as_bytes())]),
+    );
+    let original = fs::read(&path).unwrap();
+    let mut playing = fs::File::open(&path).unwrap();
+
+    write_tags(
+        &path,
+        &TagEdit {
+            title: Some("新标题".into()),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+        },
+    )
+    .unwrap();
+
+    let mut heard = Vec::new();
+    playing.read_to_end(&mut heard).unwrap();
+    assert_eq!(heard, original, "播放中的文件被原地改写，解码会闪断");
+    assert_eq!(read_tags(&path).unwrap().title.as_deref(), Some("新标题"));
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains("quxia-tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "写完后还留着临时文件：{leftovers:?}");
+}
+
+#[test]
+fn writing_tags_through_a_symlink_updates_the_target() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("real.mp3");
+    write_mp3(
+        &target,
+        &id3v2(&[text_frame(b"TIT2", 3, "旧标题".as_bytes())]),
+    );
+    let link = dir.path().join("link.mp3");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let original = fs::read(&target).unwrap();
+    let mut playing = fs::File::open(&link).unwrap();
+
+    write_tags(
+        &link,
+        &TagEdit {
+            title: Some("新标题".into()),
+            artist: None,
+            album: None,
+            album_artist: None,
+            track_number: None,
+            disc_number: None,
+            year: None,
+            genre: None,
+        },
+    )
+    .unwrap();
+
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    let mut heard = Vec::new();
+    playing.read_to_end(&mut heard).unwrap();
+    assert_eq!(heard, original, "播放中的目标文件被原地改写");
+    assert_eq!(read_tags(&target).unwrap().title.as_deref(), Some("新标题"));
 }
 
 #[test]

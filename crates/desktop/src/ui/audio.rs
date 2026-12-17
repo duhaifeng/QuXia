@@ -3,37 +3,24 @@ use quxia_core::effects::{Effects, Preset, FREQUENCIES};
 use quxia_core::AudioInfo;
 
 impl PlayerApp {
-    pub(super) fn audio_button(&mut self, ui: &mut Ui, area: Rect) {
-        let response = ui
-            .interact(area, ui.id().with("audio"), Sense::click())
-            .on_hover_text("音质与音效 · 输出设备、均衡器、响度补偿");
+    pub(super) fn audio_button(&mut self, ui: &mut Ui, at: Pos2) {
         let fx = self.settings.audio.effects;
         let mode = if fx.enabled {
             fx.preset.label()
         } else {
             "原音"
         };
-        let label = self.player.audio.as_ref().map_or_else(
-            || format!("音质与音效  ·  {mode}"),
+        let tip = self.player.audio.as_ref().map_or_else(
+            || format!("音质与音效 · {mode}"),
             |info| {
                 format!(
-                    "{}  {}k  ·  {mode}",
+                    "音质与音效 · {}  {}k · {mode}",
                     info.format,
                     info.source_rate as f32 / 1000.
                 )
             },
         );
-        let active = fx.enabled || self.audio_open;
-        let fill = if response.hovered() {
-            LINE
-        } else if active {
-            ACTIVE
-        } else {
-            RAISED
-        };
-        ui.painter().rect_filled(area, 6., fill);
-        center(ui, area, &label, 12., if active { MINT } else { SUB });
-        if response.clicked() {
+        if icon(ui, at, ph::EQUALIZER, &tip, fx.enabled || self.audio_open) {
             self.audio_open = !self.audio_open;
             if self.audio_open {
                 self.send(Cmd::OutputDevices);
@@ -167,6 +154,18 @@ fn equalizer(ui: &mut Ui, fx: &mut Effects) {
                 },
             );
         });
+    });
+    ui.horizontal(|ui| {
+        let widen = ui
+            .checkbox(&mut fx.stereo_widen, "声场拓宽")
+            .on_hover_text("增强左右声道中高频的差异，保留居中人声");
+        let focus = ui
+            .checkbox(&mut fx.bass_focus, "低频聚焦")
+            .on_hover_text("收窄低频的左右差异，让低音更集中");
+        if (widen.changed() && fx.stereo_widen) || (focus.changed() && fx.bass_focus) {
+            fx.enabled = true;
+        }
+        ui.small("仅对双声道音源生效");
     });
     ui.horizontal(|ui| {
         for preset in Preset::ALL {

@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use std::time::Instant;
 
 #[test]
 fn returning_to_the_same_song_does_not_accept_an_earlier_request() {
@@ -29,7 +30,7 @@ fn readonly_starts_with_catalog_and_settings_and_cannot_delete_or_enrich() {
     db.add_to_playlist(playlist.id, &[track.id]).unwrap();
     drop(db);
 
-    let (tx, rx) = start(egui::Context::default(), dir.clone(), true);
+    let (tx, rx, worker) = start(egui::Context::default(), dir.clone(), true);
     let receive = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let mut seen = [false; 3];
     for _ in 0..3 {
@@ -90,6 +91,7 @@ fn readonly_starts_with_catalog_and_settings_and_cannot_delete_or_enrich() {
     }
     assert_eq!(fs::read(&audio).unwrap(), b"fixture");
     drop(tx);
+    worker.join().unwrap();
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(3)),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -134,7 +136,7 @@ fn stale_selection_prevents_deleting_the_whole_batch() {
     for name in ["one.wav", "two.wav"] {
         fs::write(music.join(name), b"fixture").unwrap();
     }
-    let (tx, rx) = start(egui::Context::default(), dir.clone(), false);
+    let (tx, rx, worker) = start(egui::Context::default(), dir.clone(), false);
     tx.send(Cmd::AddRoot(music.to_string_lossy().into_owned()))
         .unwrap();
     let mut tracks = loop {
@@ -163,6 +165,7 @@ fn stale_selection_prevents_deleting_the_whole_batch() {
     assert_eq!(fs::read(&tracks[0].path).unwrap(), b"fixture");
     assert_eq!(fs::read(&tracks[1].path).unwrap(), b"new wav");
     drop(tx);
+    worker.join().unwrap();
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(5)),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -184,4 +187,38 @@ fn cover_is_downscaled_and_bad_bytes_are_ignored() {
         .unwrap();
     assert_eq!(thumbnail(small.get_ref()).unwrap().size, [40, 20]);
     assert!(thumbnail(b"bad cover").is_none());
+}
+
+#[test]
+fn playback_progress_is_saved_on_a_checkpoint_and_every_few_seconds() {
+    let mut saved = PlaybackSave::default();
+    let start = Instant::now();
+    assert_eq!(
+        saved.due(Some(4), 1_000, true, start, false),
+        Some((4, 1_000))
+    );
+    assert_eq!(
+        saved.due(Some(4), 1_200, true, start + Duration::from_secs(1), false),
+        None
+    );
+    assert_eq!(
+        saved.due(Some(4), 8_000, true, start + Duration::from_secs(5), false),
+        Some((4, 8_000))
+    );
+    assert_eq!(
+        saved.due(Some(4), 9_000, false, start + Duration::from_secs(6), true),
+        Some((4, 9_000))
+    );
+    assert_eq!(
+        saved.due(None, 0, false, start + Duration::from_secs(7), true),
+        None
+    );
+    assert_eq!(
+        saved.due(Some(4), 9_000, false, start + Duration::from_secs(8), true),
+        None
+    );
+    assert_eq!(
+        saved.due(Some(9), 0, true, start + Duration::from_secs(9), true),
+        Some((9, 0))
+    );
 }

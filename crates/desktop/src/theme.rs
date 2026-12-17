@@ -121,6 +121,12 @@ pub fn center(ui: &Ui, area: Rect, content: &str, size: f32, color: Color32) {
 }
 
 pub fn icon(ui: &mut Ui, at: Pos2, glyph: &str, tip: &str, active: bool) -> bool {
+    let (response, color) = icon_button(ui, at, tip, active);
+    center(ui, response.rect, glyph, 19., color);
+    response.clicked()
+}
+
+pub fn icon_button(ui: &mut Ui, at: Pos2, tip: &str, active: bool) -> (Response, Color32) {
     let r = Rect::from_center_size(at, Vec2::splat(32.));
     let response = ui
         .interact(r, ui.id().with(tip), Sense::click())
@@ -128,20 +134,14 @@ pub fn icon(ui: &mut Ui, at: Pos2, glyph: &str, tip: &str, active: bool) -> bool
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(r, 8., LINE);
     }
-    center(
-        ui,
-        r,
-        glyph,
-        19.,
-        if active {
-            MINT
-        } else if response.hovered() {
-            TEXT
-        } else {
-            SUB
-        },
-    );
-    response.clicked()
+    let color = if active {
+        MINT
+    } else if response.hovered() {
+        TEXT
+    } else {
+        SUB
+    };
+    (response, color)
 }
 
 pub fn duration(ms: u64) -> String {

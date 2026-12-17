@@ -12,6 +12,9 @@ pub struct LibraryRoot {
 pub struct FileVersion {
     #[cfg(unix)]
     pub(crate) node: (u64, u64),
+    // 标签改写会换成新 inode。origin 记下最初那一个，尚未执行的补全仍能认出同一首。
+    #[cfg(unix)]
+    pub(crate) origin: Option<(u64, u64)>,
     pub(crate) created: Option<SystemTime>,
     pub(crate) modified: SystemTime,
     pub(crate) len: u64,

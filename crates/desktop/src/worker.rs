@@ -103,16 +103,20 @@ enum Job {
     Quit,
 }
 
-pub fn start(ctx: egui::Context, dir: PathBuf, readonly: bool) -> (Sender<Cmd>, Receiver<Event>) {
+pub fn start(
+    ctx: egui::Context,
+    dir: PathBuf,
+    readonly: bool,
+) -> (Sender<Cmd>, Receiver<Event>, thread::JoinHandle<()>) {
     let (cmd, commands) = mpsc::channel();
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
         let events = Events(tx, ctx);
         if let Err(err) = run(commands, &events, dir, readonly) {
             events.send(Event::Error(err.to_string()));
         }
     });
-    (cmd, rx)
+    (cmd, rx, worker)
 }
 
 fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -> Result<()> {
@@ -131,14 +135,22 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
     let library = Library::open(dir)?;
     let mut settings = library.settings()?;
     settings.auto_enrich &= !readonly;
+    let snapshot = library.restore_playback()?;
     events.send(Event::Settings(settings.clone()));
-    events.send(Event::Player(library.player_snapshot()?));
+    events.send(Event::Player(snapshot.clone()));
+    let mut now = Current::default();
+    if snapshot.track_id.is_some() {
+        now.select(snapshot.track_id);
+    }
     let shared = Arc::new(Mutex::new(Session {
         library,
-        now: Current::default(),
+        now,
         settings,
     }));
     let media = media_thread(shared.clone(), events.clone());
+    if snapshot.track_id.is_some() {
+        let _ = media.send(shared.lock().unwrap().now);
+    }
     let (jobs, inbox) = mpsc::channel();
     let (lookups, searches) = mpsc::channel();
     let watch = if readonly {
@@ -151,6 +163,7 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
 
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
     let mut next_poll: Option<Instant> = None;
+    let mut playback_save = PlaybackSave::default();
     loop {
         let cmd = if let Some(deadline) = next_poll {
             // 即使预览命令持续排队，到期也要优先同步曲末和歌词。
@@ -174,6 +187,10 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             });
             continue;
         }
+        let checkpoint = matches!(
+            cmd,
+            Some(Cmd::Play(..) | Cmd::Toggle | Cmd::Prev | Cmd::Next | Cmd::Seek(_))
+        );
         let mut session = shared.lock().unwrap();
         let lib = &session.library;
         let restart = matches!(cmd, Some(Cmd::Play(..) | Cmd::Prev | Cmd::Next));
@@ -271,6 +288,17 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             }
         };
         let id = snapshot.track_id;
+        if let Some((track_id, position_ms)) = playback_save.due(
+            id,
+            snapshot.position_ms,
+            snapshot.playing,
+            Instant::now(),
+            checkpoint,
+        ) {
+            if let Err(err) = session.library.save_playback(track_id, position_ms) {
+                events.send(Event::Error(err.to_string()));
+            }
+        }
         let changed = restart || id != session.now.id;
         let playing = snapshot.playing;
         let failed_output = check_output && id.is_some() && snapshot.audio.is_none();
@@ -300,8 +328,54 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             }
         }
     }
+    let session = shared.lock().unwrap();
+    let saved = session
+        .library
+        .player_snapshot()
+        .and_then(|snapshot| match snapshot.track_id {
+            Some(id) => session.library.save_playback(id, snapshot.position_ms),
+            None => Ok(()),
+        });
+    if let Err(err) = saved {
+        eprintln!("[播放] 退出时保存进度失败：{err}");
+    }
+    drop(session);
     let _ = jobs.send(Job::Quit);
     Ok(())
+}
+
+// 播放中大约每 5 秒记一次进度。切歌、暂停和拖动立刻记。没有当前曲目时不覆盖上次记录。
+#[derive(Default)]
+struct PlaybackSave {
+    track: Option<i64>,
+    position_ms: u64,
+    at: Option<Instant>,
+}
+
+impl PlaybackSave {
+    fn due(
+        &mut self,
+        track: Option<i64>,
+        position_ms: u64,
+        playing: bool,
+        now: Instant,
+        checkpoint: bool,
+    ) -> Option<(i64, u64)> {
+        let track = track?;
+        let changed = self.track != Some(track) || position_ms != self.position_ms;
+        let periodic = playing
+            && self
+                .at
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(5));
+        if self.track != Some(track) || (changed && (checkpoint || periodic)) {
+            self.track = Some(track);
+            self.position_ms = position_ms;
+            self.at = Some(now);
+            Some((track, position_ms))
+        } else {
+            None
+        }
+    }
 }
 
 fn lookup_thread(

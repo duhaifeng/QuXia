@@ -1,13 +1,14 @@
 use crate::error::{Error, Result};
-use crate::types::TagEdit;
+use crate::types::{FileVersion, TagEdit};
 use lofty::config::WriteOptions;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::Tag;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
@@ -103,8 +104,7 @@ pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<()> {
     if let Some(genre) = &edit.genre {
         tag.set_genre(genre.clone());
     }
-    tagged.save_to_path(path, WriteOptions::default())?;
-    Ok(())
+    save_replacing_open_readers(path, &tagged)
 }
 
 pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -123,8 +123,7 @@ pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<()> {
     };
     let picture = Picture::new_unchecked(PictureType::CoverFront, Some(mime), None, bytes.to_vec());
     tag.set_picture(0, picture);
-    tagged.save_to_path(path, WriteOptions::default())?;
-    Ok(())
+    save_replacing_open_readers(path, &tagged)
 }
 
 pub fn write_lyrics_tag(path: &Path, lyrics: &str) -> Result<()> {
@@ -137,8 +136,55 @@ pub fn write_lyrics_tag(path: &Path, lyrics: &str) -> Result<()> {
         .primary_tag_mut()
         .ok_or_else(|| Error::msg("无法写入歌词"))?;
     tag.insert_text(ItemKey::Lyrics, lyrics.to_string());
-    tagged.save_to_path(path, WriteOptions::default())?;
+    save_replacing_open_readers(path, &tagged)
+}
+
+// 解码器拿着原文件。原地截断会让读位置落到新标签或空洞上，播放闪一下。
+// 先写入同目录临时文件再改名，已打开的句柄仍指向改名前的内容。
+fn save_replacing_open_readers(path: &Path, tagged: &TaggedFile) -> Result<()> {
+    // 打开符号链接时解码器拿到的是目标文件。改名必须落在目标上，不能把链接本身换成副本。
+    let path = if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let origin = FileVersion::predecessor(&path);
+    let tmp_path = temp_beside(&path)?;
+    if let Err(err) = fs::copy(&path, &tmp_path) {
+        return Err(err.into());
+    }
+    let written = (|| -> Result<()> {
+        let mut file = OpenOptions::new().read(true).write(true).open(&tmp_path)?;
+        tagged.save_to(&mut file, WriteOptions::default())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Some(origin) = origin {
+        FileVersion::remember(&path, origin);
+    }
     Ok(())
+}
+
+fn temp_beside(path: &Path) -> Result<PathBuf> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| Error::msg("无法写入标签"))?;
+    let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.{n}.quxia-tmp", std::process::id()));
+    Ok(parent.join(tmp_name))
 }
 
 pub fn folder_cover(dir: &Path) -> Option<Vec<u8>> {

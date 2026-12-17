@@ -2,6 +2,7 @@ use super::{theme::*, Cmd, Column, PlayerApp, Source};
 use eframe::egui::*;
 use egui_phosphor::regular as ph;
 use quxia_core::FolderNode;
+use std::time::Instant;
 
 mod audio;
 mod transport;
@@ -56,17 +57,27 @@ impl PlayerApp {
         ui.painter()
             .vline(w - 0.5, r.y_range(), Stroke::new(1_f32, LINE));
         let c = pos2(36., 38.);
-        ui.painter().circle_filled(c, 16., MINT);
-        for radius in [5., 10.] {
-            ui.painter()
-                .circle_stroke(c, radius, Stroke::new(1.8_f32, BG));
+        let p = ui.painter();
+        p.circle_filled(c, 16., MINT);
+        p.circle_stroke(c, 11.75, Stroke::new(1.8_f32, PANEL));
+        p.circle_stroke(c, 8.75, Stroke::new(1_f32, Color32::from_black_alpha(95)));
+        p.circle_stroke(c, 5.75, Stroke::new(1.6_f32, PANEL));
+        p.circle_filled(c, 1.9, PANEL);
+
+        let pivot = c + vec2(12., -12.);
+        let bend = c + vec2(12., -4.5);
+        let head = [c + vec2(10., -2.5), c + vec2(7.75, -0.25)];
+        // 先用侧栏底色留出缺口，让唱臂跨过唱片纹路时仍有清晰的轮廓。
+        for (color, inset) in [(PANEL, 1.4_f32), (MINT, 0.)] {
+            p.circle_filled(pivot, 2.8 + inset, color);
+            p.add(Shape::line(
+                vec![pivot, bend, head[0]],
+                Stroke::new(2. + inset * 2., color),
+            ));
+            p.line_segment(head, Stroke::new(3.6 + inset * 2., color));
         }
-        ui.painter().circle_filled(c, 2., BG);
-        ui.painter().line_segment(
-            [c + vec2(6., -9.), c + vec2(12., -15.)],
-            Stroke::new(3_f32, PANEL),
-        );
-        text(ui, rect(62., 17., 136., 40.), "QuXia", 24., TEXT);
+        p.circle_filled(pivot, 1.1, PANEL);
+        text(ui, rect(62., 17., 136., 40.), "曲匣", 24., TEXT);
         text(ui, rect(22., 74., 130., 24.), "我的音乐", 12., DIM);
         if icon(
             ui,
@@ -473,109 +484,174 @@ impl PlayerApp {
                     }
                 }
             }
-            return;
-        }
-        let mut list = sub(ui, rect(x, 113., w + 13., area.height() - 118.), "rows");
-        list.spacing_mut().item_spacing.y = 0.;
-        let mut scroll = ScrollArea::vertical()
-            .id_salt("tracks")
-            .auto_shrink([false, false]);
-        if std::mem::take(&mut self.view.scroll_top) {
-            scroll = scroll.vertical_scroll_offset(0.);
-        }
-        scroll.show_rows(&mut list, ROW, self.view.rows.len(), |ui, range| {
-            for index in range {
-                let i = self.view.rows[index];
-                let id = self.view.catalog.tracks[i].id;
-                let (row, _) = ui.allocate_exact_size(vec2(w, ROW), Sense::hover());
-                let res = ui.interact(row, ui.id().with(("song", id)), Sense::click());
-                if res.clicked() || (res.secondary_clicked() && !self.view.selected.contains(&id)) {
-                    let m = ui.input(|i| i.modifiers);
-                    self.view.select(index, m.command, m.shift);
-                }
-                if res.double_clicked() {
-                    self.send(Cmd::Play(self.view.ids(), id));
-                }
-                let selected = self.view.selected.contains(&id);
-                let active = self.player.track_id == Some(id);
-                if selected || res.hovered() || active {
-                    ui.painter().rect_filled(
-                        row.shrink2(vec2(0., 1.)),
-                        6.,
-                        if selected {
-                            SELECT
-                        } else if active {
-                            ACTIVE
-                        } else {
-                            RAISED
-                        },
-                    );
-                }
-                let track = &self.view.catalog.tracks[i];
-                for &(key, _, offset, width) in &columns {
-                    let cell = rect(x + offset, row.top(), width - 10., ROW);
-                    match key {
-                        Column::Number => {
-                            let nr = rect(x, row.top(), 44., ROW);
-                            if active {
-                                center(
-                                    ui,
-                                    nr,
-                                    if self.player.playing {
-                                        ph::EQUALIZER
-                                    } else {
-                                        ph::PAUSE
-                                    },
-                                    17.,
-                                    MINT,
-                                );
-                            } else {
-                                center(
-                                    ui,
-                                    nr,
-                                    &track
-                                        .track_number
-                                        .map_or_else(|| (index + 1).to_string(), |n| n.to_string()),
-                                    12.,
-                                    DIM,
-                                );
-                            }
-                        }
-                        Column::Title => text(
-                            ui,
-                            cell,
-                            &track.title,
-                            14.,
-                            if active { MINT } else { TEXT },
-                        ),
-                        Column::Artist => text(ui, cell, &track.artist, 13., SUB),
-                        Column::Album => text(
-                            ui,
-                            cell,
-                            if track.album.is_empty() {
-                                "—"
-                            } else {
-                                &track.album
-                            },
-                            13.,
-                            DIM,
-                        ),
-                        Column::Duration => center(
-                            ui,
-                            rect(x + w - 60., row.top(), 60., ROW),
-                            &duration(track.duration_ms),
-                            12.,
-                            SUB,
-                        ),
-                        Column::File => text(ui, cell, &track.file_name, 13., DIM),
-                        Column::Order => {}
-                    }
-                }
-                res.on_hover_text(&track.path)
-                    .context_menu(|ui| self.song_menu(ui, id));
+        } else {
+            let mut list = sub(ui, rect(x, 113., w + 13., area.height() - 118.), "rows");
+            list.spacing_mut().item_spacing.y = 0.;
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("tracks")
+                .auto_shrink([false, false]);
+            let viewport = area.height() - 118.;
+            if let Some(row) = self.view.scroll_to.take() {
+                self.view.scroll_top = false;
+                scroll =
+                    scroll.vertical_scroll_offset(row_offset(row, viewport, self.view.rows.len()));
+            } else if std::mem::take(&mut self.view.scroll_top) {
+                scroll = scroll.vertical_scroll_offset(0.);
             }
-        });
+            scroll.show_rows(&mut list, ROW, self.view.rows.len(), |ui, range| {
+                for index in range {
+                    let i = self.view.rows[index];
+                    let id = self.view.catalog.tracks[i].id;
+                    let (row, _) = ui.allocate_exact_size(vec2(w, ROW), Sense::hover());
+                    let res = ui.interact(row, ui.id().with(("song", id)), Sense::click());
+                    if res.clicked()
+                        || (res.secondary_clicked() && !self.view.selected.contains(&id))
+                    {
+                        let m = ui.input(|i| i.modifiers);
+                        self.view.select(index, m.command, m.shift);
+                    }
+                    if res.double_clicked() {
+                        self.send(Cmd::Play(self.view.ids(), id));
+                    }
+                    let selected = self.view.selected.contains(&id);
+                    let active = self.player.track_id == Some(id);
+                    if selected || res.hovered() || active {
+                        ui.painter().rect_filled(
+                            row.shrink2(vec2(0., 1.)),
+                            6.,
+                            if selected {
+                                SELECT
+                            } else if active {
+                                ACTIVE
+                            } else {
+                                RAISED
+                            },
+                        );
+                    }
+                    let track = &self.view.catalog.tracks[i];
+                    for &(key, _, offset, width) in &columns {
+                        let cell = rect(x + offset, row.top(), width - 10., ROW);
+                        match key {
+                            Column::Number => {
+                                let nr = rect(x, row.top(), 44., ROW);
+                                if active {
+                                    center(
+                                        ui,
+                                        nr,
+                                        if self.player.playing {
+                                            ph::EQUALIZER
+                                        } else {
+                                            ph::PAUSE
+                                        },
+                                        17.,
+                                        MINT,
+                                    );
+                                } else {
+                                    center(
+                                        ui,
+                                        nr,
+                                        &track.track_number.map_or_else(
+                                            || (index + 1).to_string(),
+                                            |n| n.to_string(),
+                                        ),
+                                        12.,
+                                        DIM,
+                                    );
+                                }
+                            }
+                            Column::Title => text(
+                                ui,
+                                cell,
+                                &track.title,
+                                14.,
+                                if active { MINT } else { TEXT },
+                            ),
+                            Column::Artist => text(ui, cell, &track.artist, 13., SUB),
+                            Column::Album => text(
+                                ui,
+                                cell,
+                                if track.album.is_empty() {
+                                    "—"
+                                } else {
+                                    &track.album
+                                },
+                                13.,
+                                DIM,
+                            ),
+                            Column::Duration => center(
+                                ui,
+                                rect(x + w - 60., row.top(), 60., ROW),
+                                &duration(track.duration_ms),
+                                12.,
+                                SUB,
+                            ),
+                            Column::File => text(ui, cell, &track.file_name, 13., DIM),
+                            Column::Order => {}
+                        }
+                    }
+                    res.on_hover_text(&track.path)
+                        .context_menu(|ui| self.song_menu(ui, id));
+                }
+            });
+        }
+        let rows = rect(x, 113., w, (area.height() - 118.).max(0.));
+        if rows.width() >= 56. && rows.height() >= 56. {
+            self.locate_button(ui, rows);
+        }
     }
+
+    fn locate_button(&mut self, ui: &mut Ui, rows: Rect) {
+        let at = rows.right_bottom() - vec2(36., 36.);
+        let hit = Rect::from_center_size(at, Vec2::splat(40.));
+        let response = ui
+            .interact(hit, ui.id().with("定位到当前播放"), Sense::click())
+            .on_hover_text("定位到当前播放");
+        let fill = if response.hovered() || response.has_focus() {
+            RAISED
+        } else {
+            PANEL
+        };
+        ui.painter().circle_filled(at, 20., fill);
+        ui.painter()
+            .circle_stroke(at, 20., Stroke::new(1_f32, LINE));
+        center(
+            ui,
+            hit,
+            ph::CROSSHAIR,
+            18.,
+            if self.player.track_id.is_some() {
+                MINT
+            } else if response.hovered() {
+                TEXT
+            } else {
+                SUB
+            },
+        );
+        if response.clicked() {
+            self.locate_playing();
+        }
+    }
+
+    fn locate_playing(&mut self) {
+        let Some(id) = self.player.track_id else {
+            self.notice = Some(("当前没有正在播放的歌曲".into(), false, Instant::now()));
+            return;
+        };
+        if let Some(row) = self.view.reveal(id) {
+            if matches!(self.view.source, Source::All) {
+                self.tab = 0;
+            }
+            self.view.scroll_to = Some(row);
+        } else {
+            self.notice = Some(("这首歌已经不在曲库里".into(), true, Instant::now()));
+        }
+    }
+}
+
+pub(crate) fn row_offset(row: usize, viewport: f32, rows: usize) -> f32 {
+    let content = rows as f32 * ROW;
+    let max_offset = (content - viewport).max(0.);
+    (row as f32 * ROW - (viewport - ROW) * 0.5).clamp(0., max_offset)
 }
 
 const SIDE_MIN: f32 = 168.;

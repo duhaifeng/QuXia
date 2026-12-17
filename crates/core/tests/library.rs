@@ -400,3 +400,25 @@ fn enrichment_rechecks_local_edits_and_only_fills_missing_fields() {
         "Local lyrics"
     );
 }
+
+#[test]
+fn playback_progress_is_kept_until_the_song_disappears() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let db = Database::open(&data.join("library.sqlite")).unwrap();
+    assert!(db.playback().unwrap().is_none());
+    db.save_playback(Some(3), 15_250).unwrap();
+    drop(db);
+    let db = Database::open(&data.join("library.sqlite")).unwrap();
+    assert_eq!(db.playback().unwrap(), Some((3, 15_250)));
+    drop(db);
+    let lib = Library::open(data.clone()).unwrap();
+    let snapshot = lib.restore_playback().unwrap();
+    assert_eq!(snapshot.track_id, None);
+    drop(lib);
+    assert!(Database::open(&data.join("library.sqlite"))
+        .unwrap()
+        .playback()
+        .unwrap()
+        .is_none());
+}

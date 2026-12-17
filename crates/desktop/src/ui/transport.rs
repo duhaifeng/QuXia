@@ -109,7 +109,7 @@ impl PlayerApp {
             12.,
             SUB,
         );
-        self.audio_button(ui, rect(w - 203., y + 5., 150., 22.));
+        self.audio_button(ui, pos2(w - 218., y + 44.));
         let volume = self.player.volume;
         if icon(
             ui,
@@ -148,14 +148,16 @@ impl PlayerApp {
         } else {
             "显示歌词"
         };
-        if icon(
-            ui,
-            pos2(w - 34., y + 44.),
-            ph::MICROPHONE,
-            tip,
-            can_show && self.settings.lyrics_visible,
-        ) && can_show
-        {
+        let at = pos2(w - 34., y + 44.);
+        let (lyrics, color) = icon_button(ui, at, tip, can_show && self.settings.lyrics_visible);
+        let p = ui.painter();
+        let stroke = Stroke::new(1.5_f32, color);
+        p.circle_filled(at + vec2(-6., 4.5), 2.75, color);
+        p.line_segment([at + vec2(-4., 4.5), at + vec2(-4., -7.)], stroke);
+        p.line_segment([at + vec2(-4., -7.), at + vec2(0., -5.)], stroke);
+        p.line_segment([at + vec2(0., -1.), at + vec2(8.5, -1.)], stroke);
+        p.line_segment([at + vec2(0., 4.), at + vec2(6., 4.)], stroke);
+        if lyrics.clicked() && can_show {
             self.settings.lyrics_visible = !self.settings.lyrics_visible;
             self.send(Cmd::Settings(self.settings.clone()));
         }

@@ -40,6 +40,7 @@ pub struct Browser {
     pub artists: Vec<(String, usize)>,
     pub albums: Vec<(String, usize)>,
     pub scroll_top: bool,
+    pub scroll_to: Option<usize>,
     pub anchor: Option<i64>,
     by_id: HashMap<i64, usize>,
     keys: Vec<String>,
@@ -67,6 +68,30 @@ impl Browser {
     pub fn track(&self, id: i64) -> Option<&Track> {
         self.by_id.get(&id).map(|i| &self.catalog.tracks[*i])
     }
+    pub fn reveal(&mut self, id: i64) -> Option<usize> {
+        if !self.by_id.contains_key(&id) {
+            return None;
+        }
+        if let Some(row) = self.row_index(id) {
+            return Some(row);
+        }
+        if !self.search.is_empty() {
+            self.search.clear();
+            self.filter();
+            if let Some(row) = self.row_index(id) {
+                return Some(row);
+            }
+        }
+        self.open(Source::All);
+        self.row_index(id)
+    }
+
+    fn row_index(&self, id: i64) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|&i| self.catalog.tracks[i].id == id)
+    }
+
     pub fn ids(&self) -> Vec<i64> {
         self.rows
             .iter()

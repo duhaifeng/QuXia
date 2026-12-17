@@ -16,6 +16,8 @@ pub use output::output_devices;
 
 pub(crate) enum Command {
     Play { tracks: Vec<Track>, index: usize },
+    // 重新打开时载入上次的歌，停在保存的进度上，不自动出声。
+    Cue { track: Track, offset_ms: u64 },
     Relocate(i64, String),
     Remove(HashSet<i64>),
     Toggle,
@@ -48,6 +50,10 @@ impl Player {
         self.tx
             .send(Command::Play { tracks, index })
             .map_err(|e| Error::msg(e.to_string()))
+    }
+
+    pub(crate) fn cue(&self, track: Track, offset_ms: u64) -> Result<()> {
+        self.send(Command::Cue { track, offset_ms })
     }
 
     pub fn toggle(&self) -> Result<()> {
@@ -149,6 +155,13 @@ impl AudioState {
                 self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
                 self.sink = None;
                 self.start_current(0, false);
+            }
+            Command::Cue { track, offset_ms } => {
+                self.queue = vec![track];
+                self.info = None;
+                self.index = Some(0);
+                self.sink = None;
+                self.start_current(offset_ms, true);
             }
             Command::Relocate(id, path) => {
                 for track in self.queue.iter_mut().filter(|t| t.id == id) {
@@ -537,9 +550,13 @@ mod tests {
         let db = Database::open(std::path::Path::new(":memory:")).unwrap();
         let mut settings = db.settings().unwrap();
         assert!(!settings.audio.effects.enabled);
+        let old: Effects = serde_json::from_str(r#"{"enabled":true,"preset":"Vocal"}"#).unwrap();
+        assert!(old.enabled && !old.stereo_widen && !old.bass_focus);
         settings.audio.rate = Some(48000);
         settings.audio.device = Some("USB 音箱".into());
         settings.audio.effects.enabled = true;
+        settings.audio.effects.stereo_widen = true;
+        settings.audio.effects.bass_focus = true;
         settings.audio.effects.bands[2] = -4.;
         db.save_settings(&settings).unwrap();
         assert_eq!(db.settings().unwrap().audio, settings.audio);
@@ -820,6 +837,34 @@ mod tests {
             file_name: "long.wav".into(),
             folder: path.parent().unwrap().to_string_lossy().into_owned(),
         }
+    }
+
+    #[test]
+    fn cue_opens_paused_at_the_saved_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        write_long_wav(&path, 30);
+        let mut state = AudioState::new(idle);
+        state.handle(Command::Cue {
+            track: long_track(&path, 30),
+            offset_ms: 12_500,
+        });
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.track_id, Some(1));
+        assert!(!snapshot.playing);
+        assert!(
+            snapshot.position_ms.abs_diff(12_500) < 250,
+            "恢复后的进度是 {}ms",
+            snapshot.position_ms
+        );
+        state.handle(Command::Toggle);
+        let continued = state.snapshot();
+        assert!(continued.playing);
+        assert!(
+            continued.position_ms.abs_diff(12_500) < 500,
+            "继续播放从 {}ms 开始",
+            continued.position_ms
+        );
     }
 
     #[test]
