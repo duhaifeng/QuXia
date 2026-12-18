@@ -53,7 +53,13 @@ impl PlayerApp {
         if icon(ui, pos2(c - 59., y + 30.), ph::SKIP_BACK, "上一首", false) {
             self.send(Cmd::Prev);
         }
-        if icon(ui, pos2(c + 59., y + 30.), ph::SKIP_FORWARD, "下一首", false) {
+        if icon(
+            ui,
+            pos2(c + 59., y + 30.),
+            ph::SKIP_FORWARD,
+            "下一首",
+            false,
+        ) {
             self.send(Cmd::Next);
         }
         if let Some((id, stars, local)) = like {
@@ -143,11 +149,12 @@ impl PlayerApp {
             12.,
             muted(),
         );
-        self.audio_button(ui, pos2(w - 218., y + 44.));
         let volume = self.player.volume;
+        // 歌词按钮在 w - 66。窗口够宽、歌词按钮会显示时，把音量条左移，拉开间距。
+        let lyrics_gap = if w >= 1000. { 24. } else { 0. };
         if icon(
             ui,
-            pos2(w - 182., y + 44.),
+            pos2(w - 182. - lyrics_gap, y + 44.),
             if volume <= 0. {
                 ph::SPEAKER_SLASH
             } else {
@@ -166,7 +173,7 @@ impl PlayerApp {
         }
         let (res, value) = scrubber(
             ui,
-            rect(w - 158., y + 32., 82., 24.),
+            rect(w - 158. - lyrics_gap, y + 32., 82., 24.),
             "volume",
             volume,
             muted(),
@@ -188,7 +195,7 @@ impl PlayerApp {
         } else {
             "显示歌词"
         };
-        let at = pos2(w - 34., y + 44.);
+        let at = pos2(w - 66., y + 44.);
         let (lyrics, color) = icon_button(ui, at, tip, can_show && self.settings.lyrics_visible);
         let p = ui.painter();
         let stroke = Stroke::new(1.5_f32, color);
@@ -201,6 +208,7 @@ impl PlayerApp {
             self.settings.lyrics_visible = !self.settings.lyrics_visible;
             self.send(Cmd::Settings(self.settings.clone()));
         }
+        self.settings_button(ui, pos2(w - 34., y + 44.));
     }
 
     pub(super) fn details(&mut self, ui: &mut Ui) {

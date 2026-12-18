@@ -1,5 +1,7 @@
+use quxia_core::library::Library;
 use quxia_core::scan::scan_root;
 use quxia_core::tags::{read_tags, write_tags};
+use quxia_core::types::TrackQuery;
 use quxia_core::TagEdit;
 use std::fs;
 use std::io::Read;
@@ -321,6 +323,246 @@ fn writing_tags_through_a_symlink_updates_the_target() {
     playing.read_to_end(&mut heard).unwrap();
     assert_eq!(heard, original, "播放中的目标文件被原地改写");
     assert_eq!(read_tags(&target).unwrap().title.as_deref(), Some("新标题"));
+}
+
+#[test]
+fn reads_other_tags_when_the_date_is_not_digits() {
+    for date in [b"2020/01/01\0".as_slice(), b"2020.01.01\0".as_slice()] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("dated.mp3");
+        write_mp3(
+            &path,
+            &id3v2(&[
+                text_frame(b"TIT2", 3, b"Song\0"),
+                text_frame(b"TPE1", 3, b"Singer\0"),
+                text_frame(b"TDRC", 0, date),
+            ]),
+        );
+
+        let tags = read_tags(&path).unwrap();
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert_eq!(tags.artist.as_deref(), Some("Singer"));
+        assert!(tags.duration_ms > 0, "坏日期不应把时长读成 0");
+
+        write_tags(
+            &path,
+            &TagEdit {
+                title: None,
+                artist: None,
+                album: Some("Dawn".into()),
+                album_artist: None,
+                track_number: None,
+                disc_number: None,
+                year: None,
+                genre: None,
+            },
+        )
+        .unwrap();
+        let tags = read_tags(&path).unwrap();
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert_eq!(tags.album.as_deref(), Some("Dawn"));
+        assert!(tags.duration_ms > 0);
+    }
+}
+
+#[test]
+fn reads_lyrics_when_utf16_content_has_no_bom() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("lyrics.mp3");
+    let uslt = [
+        1, b'e', b'n', b'g', 0xFF, 0xFE, 0x00, 0x00, 0x5A, 0x66, 0x0A, 0x4E,
+    ];
+    write_mp3(
+        &path,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            id3v2_frame(b"USLT", &uslt),
+            text_frame(b"TIT3", 1, &[0x81]),
+        ]),
+    );
+
+    let tags = read_tags(&path).unwrap();
+    assert_eq!(tags.title.as_deref(), Some("Song"));
+    assert_eq!(tags.artist.as_deref(), Some("Singer"));
+    assert_eq!(tags.lyrics.as_deref(), Some("晚上"));
+
+    let mut title = vec![1];
+    for byte in b"Song" {
+        title.push(*byte);
+        title.push(0);
+    }
+    let named = dir.path().join("title.mp3");
+    write_mp3(&named, &id3v2(&[id3v2_frame(b"TIT2", &title)]));
+    assert_eq!(read_tags(&named).unwrap().title.as_deref(), Some("Song"));
+
+    let bare = dir.path().join("bare-desc.mp3");
+    write_mp3(
+        &bare,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            id3v2_frame(
+                b"USLT",
+                &[1, b'e', b'n', b'g', 0x00, 0x00, 0x5A, 0x66, 0x0A, 0x4E],
+            ),
+        ]),
+    );
+    assert_eq!(read_tags(&bare).unwrap().lyrics.as_deref(), Some("晚上"));
+}
+
+#[test]
+fn reads_other_tags_when_utf8_text_is_invalid() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("bad-utf8.mp3");
+    write_mp3(
+        &path,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            text_frame(b"TIT3", 3, &[0xB8, 0xE8, 0xC7, 0xFA]),
+            id3v2_frame(b"USLT", &[3, b'e', b'n', b'g', 0x00, 0xB8, 0xE8]),
+        ]),
+    );
+    let tags = read_tags(&path).unwrap();
+    assert_eq!(tags.title.as_deref(), Some("Song"));
+    assert_eq!(tags.artist.as_deref(), Some("Singer"));
+    assert!(tags.lyrics.is_none());
+
+    let broken = dir.path().join("broken-title.mp3");
+    write_mp3(
+        &broken,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, &[0xB8, 0xE8, 0xC7, 0xFA]),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+        ]),
+    );
+    let tags = read_tags(&broken).unwrap();
+    assert!(tags.title.is_none());
+    assert_eq!(tags.artist.as_deref(), Some("Singer"));
+}
+
+#[test]
+fn import_fills_song_whose_date_is_not_digits() {
+    let dir = tempdir().unwrap();
+    let source_dir = dir.path().join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    let source = source_dir.join("Singer - Song.mp3");
+    write_mp3(
+        &source,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            text_frame(b"TALB", 3, b"Dawn\0"),
+        ]),
+    );
+    fs::write(source.with_extension("lrc"), "[00:01.00]晚上\n").unwrap();
+    let source_lib = Library::open(dir.path().join("source-data")).unwrap();
+    source_lib.add_root(source_dir.to_str().unwrap()).unwrap();
+    let package = dir.path().join("meta.zip");
+    source_lib.export_metadata(&package).unwrap();
+
+    let dest_dir = dir.path().join("dest");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("copy.mp3");
+    write_mp3(
+        &dest,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            text_frame(b"TDRC", 0, b"2020/01/01\0"),
+        ]),
+    );
+    let dest_lib = Library::open(dir.path().join("dest-data")).unwrap();
+    dest_lib.add_root(dest_dir.to_str().unwrap()).unwrap();
+    let report = dest_lib.import_metadata(&package).unwrap();
+    assert_eq!(report.failed, 0, "{:?}", report.first_error);
+    assert_eq!(report.filled, 1);
+    let track = dest_lib
+        .query_tracks(&TrackQuery::default())
+        .unwrap()
+        .remove(0);
+    assert_eq!(track.album, "Dawn");
+    assert_eq!(read_tags(&dest).unwrap().album.as_deref(), Some("Dawn"));
+    assert_eq!(dest_lib.lyrics_for(track.id).unwrap().lines[0].text, "晚上");
+}
+
+#[test]
+fn import_fills_song_whose_utf16_lyrics_have_no_bom() {
+    let dir = tempdir().unwrap();
+    let source_dir = dir.path().join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    let source = source_dir.join("Singer - Song.mp3");
+    write_mp3(
+        &source,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            text_frame(b"TALB", 3, b"Dawn\0"),
+        ]),
+    );
+    let source_lib = Library::open(dir.path().join("source-data")).unwrap();
+    source_lib.add_root(source_dir.to_str().unwrap()).unwrap();
+    let package = dir.path().join("meta.zip");
+    source_lib.export_metadata(&package).unwrap();
+
+    let dest_dir = dir.path().join("dest");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("copy.mp3");
+    write_mp3(
+        &dest,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            id3v2_frame(
+                b"USLT",
+                &[1, b'e', b'n', b'g', 0xFF, 0xFE, 0x00, 0x00, 0x5A, 0x66],
+            ),
+        ]),
+    );
+    let dest_lib = Library::open(dir.path().join("dest-data")).unwrap();
+    dest_lib.add_root(dest_dir.to_str().unwrap()).unwrap();
+    let report = dest_lib.import_metadata(&package).unwrap();
+    assert_eq!(report.failed, 0, "{:?}", report.first_error);
+    assert_eq!(report.filled, 1);
+    assert_eq!(read_tags(&dest).unwrap().album.as_deref(), Some("Dawn"));
+}
+
+#[test]
+fn import_fills_song_whose_utf8_text_is_invalid() {
+    let dir = tempdir().unwrap();
+    let source_dir = dir.path().join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    let source = source_dir.join("Singer - Song.mp3");
+    write_mp3(
+        &source,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            text_frame(b"TALB", 3, b"Dawn\0"),
+        ]),
+    );
+    let source_lib = Library::open(dir.path().join("source-data")).unwrap();
+    source_lib.add_root(source_dir.to_str().unwrap()).unwrap();
+    let package = dir.path().join("meta.zip");
+    source_lib.export_metadata(&package).unwrap();
+
+    let dest_dir = dir.path().join("dest");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("copy.mp3");
+    write_mp3(
+        &dest,
+        &id3v2(&[
+            text_frame(b"TIT2", 3, b"Song\0"),
+            text_frame(b"TPE1", 3, b"Singer\0"),
+            text_frame(b"TALB", 3, &[0xB8, 0xE8, 0xC7, 0xFA]),
+        ]),
+    );
+    let dest_lib = Library::open(dir.path().join("dest-data")).unwrap();
+    dest_lib.add_root(dest_dir.to_str().unwrap()).unwrap();
+    let report = dest_lib.import_metadata(&package).unwrap();
+    assert_eq!(report.failed, 0, "{:?}", report.first_error);
+    assert_eq!(report.filled, 1);
+    assert_eq!(read_tags(&dest).unwrap().album.as_deref(), Some("Dawn"));
 }
 
 #[test]

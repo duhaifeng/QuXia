@@ -70,10 +70,10 @@ struct PlayerApp {
     seek: Option<f32>,
     seek_pending: bool,
     seek_deadline: Option<Instant>,
-    audio_open: bool,
-    audio_advanced: bool,
     settings_open: bool,
+    audio_advanced: bool,
     metadata_note: Option<String>,
+    metadata_busy: bool,
     output_devices: Vec<String>,
     audio_dirty: bool,
     revealed: Option<i64>,
@@ -110,10 +110,10 @@ impl PlayerApp {
             seek: None,
             seek_pending: false,
             seek_deadline: None,
-            audio_open: false,
-            audio_advanced: false,
             settings_open: false,
+            audio_advanced: false,
             metadata_note: None,
+            metadata_busy: false,
             output_devices: Vec::new(),
             audio_dirty: false,
             revealed: None,
@@ -140,6 +140,7 @@ impl PlayerApp {
                     self.settings = settings;
                 }
                 Event::Metadata(text) => {
+                    self.metadata_busy = false;
                     self.metadata_note = Some(text.clone());
                     self.notice = Some((text, false, Instant::now()));
                 }
@@ -255,7 +256,6 @@ impl eframe::App for PlayerApp {
                 self.layout(ui);
             });
         self.show_dialog(ctx);
-        self.settings_panel(ctx);
         if let Some((msg, error, start)) = &self.notice {
             let timeout = Duration::from_secs(if *error { 8 } else { 3 });
             if start.elapsed() >= timeout {
@@ -320,7 +320,7 @@ mod tests {
     fn audio_panel_test(size: egui::Vec2) -> (impl FnMut(&str) -> egui::FullOutput, Receiver<Cmd>) {
         let (tx, commands) = std::sync::mpsc::channel();
         let (_, events) = std::sync::mpsc::channel();
-        let mut app = PlayerApp::new(tx, events, true);
+        let mut app = PlayerApp::new(tx, events, false);
         app.settings.audio.device = Some("USB Audio Device ".repeat(12));
         app.loading = false;
         app.view.search = "晴".into();
@@ -336,12 +336,19 @@ mod tests {
         });
         let ctx = egui::Context::default();
         theme::install(&ctx);
-        let mut paint = move |pos, pressed| {
+        let mut paint = move |pos, pressed, wheel: Option<f32>| {
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 ..Default::default()
             };
             input.events.push(egui::Event::PointerMoved(pos));
+            if let Some(delta) = wheel {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta),
+                    modifiers: Default::default(),
+                });
+            }
             if let Some(pressed) = pressed {
                 input.events.push(egui::Event::PointerButton {
                     pos,
@@ -356,38 +363,55 @@ mod tests {
                     .show(ctx, |ui| app.layout(ui));
             })
         };
-        let button = egui::pos2(size.x - 218., size.y - 44.);
+        let settings_btn = egui::pos2(size.x - 34., size.y - 44.);
+        let lyrics_btn = egui::pos2(size.x - 66., size.y - 44.);
+        let locate = |out: &egui::FullOutput, label: &str, visible: bool| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == label
+                        && (!visible
+                            || s.clip_rect.contains(t.visual_bounding_rect().center())) =>
+                {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
         let click = move |label: &str| {
-            let out = paint(button, None);
-            let at = if label == "音效按钮" {
-                button
+            let mut out = paint(settings_btn, None, None);
+            let at = if label == "设置按钮" {
+                settings_btn
             } else if label == "歌词按钮" {
-                egui::pos2(size.x - 34., size.y - 44.)
+                lyrics_btn
             } else {
-                out.shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t)
-                            if t.galley.text() == label
-                                && s.clip_rect.contains(t.visual_bounding_rect().center()) =>
-                        {
-                            Some(t.visual_bounding_rect().center())
+                let wheel_at = egui::pos2(size.x * 0.55, size.y * 0.42);
+                let mut found = None;
+                for pass in 0..2 {
+                    let delta = if pass == 0 { -140. } else { 140. };
+                    for _ in 0..36 {
+                        if let Some(pos) = locate(&out, label, true) {
+                            found = Some(pos);
+                            break;
                         }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("窗口 {size:?} 应显示{label}"))
+                        out = paint(wheel_at, None, Some(delta));
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found.unwrap_or_else(|| panic!("窗口 {size:?} 应显示{label}"))
             };
             for pressed in [None, Some(true), Some(false)] {
-                paint(at, pressed);
+                paint(at, pressed, None);
             }
-            paint(button, None)
+            paint(settings_btn, None, None)
         };
         (click, commands)
     }
 
     #[test]
-    fn audio_page_replaces_both_panes_and_returns_through_library_navigation() {
-        let (mut click, _commands) = audio_panel_test(egui::vec2(1180., 760.));
+    fn settings_page_replaces_both_panes_and_returns_through_library_navigation() {
+        let (mut click, commands) = audio_panel_test(egui::vec2(1180., 760.));
         let shown = |out: &egui::FullOutput, label: &str| {
             out.shapes.iter().any(|s| {
                 matches!(&s.shape,
@@ -395,11 +419,17 @@ mod tests {
                     && s.clip_rect.contains(t.visual_bounding_rect().center()))
             })
         };
-        let page = click("音效按钮");
+        let page = click("设置按钮");
+        assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
         assert!(!shown(&page, "正在播放") && !shown(&page, "晴天"));
-        for title in ["返回", "音质与音效", "文件夹", "未在播放"] {
+        for title in ["返回", "设置", "外观", "自动补全", "文件夹", "未在播放"] {
             assert!(shown(&page, title), "设置页应保留{title}");
         }
+        assert!(shown(&page, "深色") && shown(&page, "浅色"));
+        // 单页滚动：音效区在下方，滚到可见后仍在同一页。
+        let scrolled = click("启用音效");
+        assert!(shown(&scrolled, "启用音效"));
+        assert!(!shown(&scrolled, "正在播放"));
         let list = click("返回");
         assert!(shown(&list, "正在播放") && shown(&list, "晴天") && !shown(&list, "秋天"));
         for (entry, title) in [
@@ -410,7 +440,7 @@ mod tests {
             ("全部歌曲", "2 首歌曲"),
             ("文件夹", "a"),
         ] {
-            click("音效按钮");
+            click("设置按钮");
             let out = click(entry);
             assert!(
                 !shown(&out, "启用音效") && shown(&out, "正在播放"),
@@ -419,26 +449,25 @@ mod tests {
             assert!(shown(&out, title), "{entry} 应打开 {title}");
         }
         click("歌词按钮");
-        click("音效按钮");
+        click("设置按钮");
         let list = click("返回");
         assert!(shown(&list, "晴天") && !shown(&list, "正在播放"));
     }
 
     #[test]
-    fn quality_button_opens_even_at_minimum_window_size() {
-        let (mut click, commands) = audio_panel_test(egui::vec2(820., 540.));
-        let output = click("音效按钮");
+    fn quality_controls_work_from_scrolled_settings_page() {
+        let (mut click, commands) = audio_panel_test(egui::vec2(900., 1200.));
+        let output = click("设置按钮");
         assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
-        let visible = |label: &str| {
-            output.shapes.iter().any(|shape| {
+        let visible = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.text().contains(label)
                         && shape.clip_rect.contains(t.visual_bounding_rect().center()))
             })
         };
-        assert!(!visible("归零"), "默认应收起专业调节");
-        assert!(visible("保留预设") && visible("仅双声道"));
-        assert!(visible("专业调节"), "小窗口应能直接展开专业调节");
+        assert!(visible(&output, "外观") && visible(&output, "自动补全"));
+        assert!(!visible(&output, "归零"), "默认应收起专业调节");
         for (label, enabled, wide, focus) in [
             ("人声", true, false, false),
             ("声场拓宽", true, true, false),
@@ -474,28 +503,35 @@ mod tests {
             matches!(commands.try_recv(), Ok(Cmd::Audio { settings, save: true })
             if !settings.effects.enabled && settings.effects.match_level)
         );
+        click("自动补全");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Cmd::Settings(settings)) if !settings.auto_enrich
+        ));
     }
 
     #[test]
     fn long_audio_device_does_not_push_rate_out_of_view() {
-        let (mut click, _) = audio_panel_test(egui::vec2(820., 760.));
-        let output = click("音效按钮");
+        let (mut click, _) = audio_panel_test(egui::vec2(900., 1200.));
+        click("设置按钮");
+        let output = click("自动 · 跟随音源");
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Text(t) if t.galley.text() == "自动 · 跟随音源"
-                && t.visual_bounding_rect().right() < 820.
+                && t.visual_bounding_rect().right() < 900.
                 && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
     }
 
     #[test]
     fn audio_details_only_expand_for_manual_tuning() {
         let (mut panel, commands) = audio_panel_test(egui::vec2(1180., 1100.));
+        // 「归零」在展开后的均衡器顶部，比页底的「预放大」更不易被裁切。
         let mut click = |label: &str| {
             panel(label).shapes.iter().any(|s| {
                 matches!(&s.shape,
-                egui::Shape::Text(t) if t.galley.text() == "预放大")
+                egui::Shape::Text(t) if t.galley.text() == "归零")
             })
         };
-        assert!(!click("音效按钮"));
+        assert!(!click("设置按钮"));
         assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
         assert!(click("专业调节"));
         assert!(!click("专业调节"));
@@ -505,8 +541,8 @@ mod tests {
             matches!(commands.try_recv(), Ok(Cmd::Audio { settings, save: true })
             if settings.effects.enabled && settings.effects.preset == quxia_core::effects::Preset::Custom)
         );
-        click("音效按钮");
-        assert!(!click("音效按钮"));
+        click("设置按钮");
+        assert!(!click("设置按钮"));
         assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
     }
 
@@ -997,58 +1033,25 @@ mod tests {
     }
 
     #[test]
-    fn settings_button_switches_color_scheme() {
-        use egui::{pos2, vec2, Context, PointerButton, Pos2, RawInput, Rect};
-        use quxia_core::ColorScheme;
-        let ctx = Context::default();
-        let (tx, commands) = std::sync::mpsc::channel();
-        let (_events, rx) = std::sync::mpsc::channel();
-        let mut app = PlayerApp::new(tx, rx, false);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(820., 540.));
-        let paint = |app: &mut PlayerApp, pos: Pos2, pressed: Option<bool>| {
-            let mut input = RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            };
-            input.events.push(egui::Event::PointerMoved(pos));
-            if let Some(pressed) = pressed {
-                input.events.push(egui::Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                });
-            }
-            ctx.run(input, |ctx| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| app.layout(ui));
-                app.settings_panel(ctx);
+    fn settings_button_opens_scrolled_page_and_switches_color_scheme() {
+        let (mut click, commands) = audio_panel_test(egui::vec2(820., 540.));
+        let page = click("设置按钮");
+        let shown = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == label
+                        && s.clip_rect.contains(t.visual_bounding_rect().center()))
             })
         };
-        let gear = pos2(148., 86.);
-        for pressed in [None, Some(true), Some(false)] {
-            paint(&mut app, gear, pressed);
-        }
-        assert!(app.settings_open);
-        let output = paint(&mut app, gear, None);
-        let at = output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "浅色" => {
-                    Some(text.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .expect("设置窗口应显示浅色");
-        for pressed in [None, Some(true), Some(false)] {
-            paint(&mut app, at, pressed);
-        }
-        assert_eq!(app.settings.scheme, ColorScheme::Light);
+        assert!(matches!(commands.try_recv(), Ok(Cmd::OutputDevices)));
+        assert!(shown(&page, "设置") && shown(&page, "深色") && shown(&page, "浅色"));
+        assert!(shown(&page, "自动补全") && !shown(&page, "正在播放"));
+        click("浅色");
         assert!(matches!(
             commands.try_recv(),
-            Ok(Cmd::Settings(settings)) if settings.scheme == ColorScheme::Light
+            Ok(Cmd::Settings(settings)) if settings.scheme == quxia_core::ColorScheme::Light
         ));
+        let list = click("返回");
+        assert!(shown(&list, "晴天") && !shown(&list, "启用音效"));
     }
 }

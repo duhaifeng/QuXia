@@ -29,8 +29,8 @@ impl PlayerApp {
             self.settings.lyrics_width,
         );
         self.sidebar(&mut sub(ui, rect(0., 0., side, h), "sidebar"));
-        if self.audio_open {
-            self.audio_page(&mut sub(ui, rect(side, 0., w - side, h), "audio"));
+        if self.settings_open {
+            self.settings_page(&mut sub(ui, rect(side, 0., w - side, h), "settings"));
             self.resize_panes(ui, w, h, side, 0.);
         } else {
             self.table(&mut sub(ui, rect(side, 0., w - side - lyrics, h), "songs"));
@@ -44,7 +44,7 @@ impl PlayerApp {
             if ui.input(|i| i.key_pressed(Key::Space)) {
                 self.toggle();
             }
-            if !self.audio_open && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if !self.settings_open && ui.input(|i| i.key_pressed(Key::Enter)) {
                 if let Some(id) = self
                     .view
                     .anchor
@@ -86,12 +86,11 @@ impl PlayerApp {
         text(ui, rect(62., 17., 136., 40.), "曲匣", 24., ink());
         text(
             ui,
-            rect(22., 74., (w - 96.).max(40.), 24.),
+            rect(22., 74., (w - 64.).max(40.), 24.),
             "我的音乐",
             12.,
             dim(),
         );
-        self.settings_button(ui, pos2(w - 60., 86.));
         if icon(
             ui,
             pos2(w - 28., 86.),
@@ -106,7 +105,7 @@ impl PlayerApp {
             let row = rect(11., 105. + i as f32 * 40., w - 22., 36.);
             let res = ui.interact(row, ui.id().with(i), Sense::click());
             if res.clicked() {
-                self.audio_open = false;
+                self.settings_open = false;
                 self.tab = i;
                 let catalog = &self.view.catalog;
                 let source = match i {
@@ -125,7 +124,7 @@ impl PlayerApp {
                 };
                 self.view.open(source.unwrap_or_default());
             }
-            let accent = !self.audio_open && self.tab == i;
+            let accent = !self.settings_open && self.tab == i;
             if accent || res.hovered() || res.has_focus() {
                 ui.painter()
                     .rect_filled(row, 8., if accent { active_fill() } else { raised() });
@@ -169,7 +168,7 @@ impl PlayerApp {
         {
             self.dialog = Some(crate::dialogs::Dialog::Playlist(String::new()));
         }
-        let mut list = sub(ui, rect(10., 365., w - 20., r.height() - 420.), "groups");
+        let mut list = sub(ui, rect(10., 365., w - 20., r.height() - 375.), "groups");
         list.spacing_mut().item_spacing.y = 0.;
         let mut choice = None;
         let scroll = ScrollArea::vertical()
@@ -233,7 +232,7 @@ impl PlayerApp {
                     };
                     let (row, res) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
-                    let chosen = !self.audio_open && source == self.view.source;
+                    let chosen = !self.settings_open && source == self.view.source;
                     if res.hovered() || chosen {
                         ui.painter().rect_filled(
                             row,
@@ -278,52 +277,9 @@ impl PlayerApp {
             });
         }
         if let Some(source) = choice {
-            self.audio_open = false;
+            self.settings_open = false;
             self.tab = tab;
             self.view.open(source);
-        }
-        let y = r.bottom() - 27.;
-        ui.painter()
-            .hline(20. ..=w - 20., y - 26., Stroke::new(1_f32, line()));
-        let on = self.settings.auto_enrich;
-        let toggle = ui
-            .interact(
-                rect(10., y - 18., w - 20., 36.),
-                ui.id().with("enrich"),
-                Sense::click(),
-            )
-            .on_hover_text("播放时联网补全缺失的封面、标签和歌词，并写入文件");
-        center(
-            ui,
-            rect(18., y - 16., 30., 32.),
-            ph::SPARKLE,
-            17.,
-            if on { mint() } else { dim() },
-        );
-        text(
-            ui,
-            rect(55., y - 16., 90., 32.),
-            if self.readonly {
-                "只读模式"
-            } else {
-                "自动补全"
-            },
-            13.,
-            muted(),
-        );
-        ui.painter().rect_filled(
-            rect(w - 53., y - 8., 30., 16.),
-            8.,
-            if on { mint() } else { line() },
-        );
-        ui.painter().circle_filled(
-            pos2(w - if on { 31. } else { 45. }, y),
-            5.5,
-            if on { bg() } else { muted() },
-        );
-        if toggle.clicked() && !self.readonly {
-            self.settings.auto_enrich = !on;
-            self.send(Cmd::Settings(self.settings.clone()));
         }
     }
 
@@ -801,7 +757,7 @@ fn folder_row(
 ) {
     let (row, res) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
     let x = row.left() + 8. + (level.min(6) as f32) * 12.;
-    let active = !app.audio_open
+    let active = !app.settings_open
         && matches!(&app.view.source,Source::Folder(id,path) if *id==node.root_id && *path==node.path);
     let open = ui.data(|d| d.get_temp::<bool>(res.id)).unwrap_or(true);
     if active || res.hovered() {

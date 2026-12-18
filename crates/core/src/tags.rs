@@ -1,6 +1,6 @@
 use crate::error::{Error, Result};
 use crate::types::{FileVersion, TagEdit};
-use lofty::config::{ParseOptions, WriteOptions};
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::id3::v2::{Frame, FrameFlags, Id3v2Tag, PopularimeterFrame};
 use lofty::picture::{MimeType, Picture, PictureType};
@@ -9,6 +9,7 @@ use lofty::probe::Probe;
 use lofty::tag::{ItemValue, Tag, TagItem, TagType};
 use lofty::{aac::AacFile, iff::aiff::AiffFile, iff::wav::WavFile, mpeg::MpegFile};
 use std::fs::{self, OpenOptions};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,11 +32,481 @@ pub struct ReadTags {
     pub stars_from_file: bool,
 }
 
-pub fn read_tags(path: &Path) -> Result<ReadTags> {
-    let tagged = Probe::open(path)
+// 日期写成 2020/01/01、2020.01.01 时，默认解析会因为时间戳里有非数字而整份失败。
+// UTF-16 缺字节序，或标成 UTF-8 的字节不是合法 UTF-8 时，也会整份失败。
+// 这两种都改读内存里的副本：能补的补上，不能判断的那一帧丢掉，其余标签仍在。
+fn read_tagged(path: &Path) -> Result<TaggedFile> {
+    match Probe::open(path) {
+        Ok(probe) => match probe.read() {
+            Ok(tagged) => Ok(tagged),
+            Err(err) if bad_timestamp(&err) => read_probe(path, relaxed_options()),
+            Err(err) if undecodable_text(&err) => read_patched(path, err),
+            Err(err) => Err(tag_err(err)),
+        },
+        Err(err) => Err(Error::msg(format!("无法打开音频：{err}"))),
+    }
+}
+
+fn read_probe(path: &Path, options: ParseOptions) -> Result<TaggedFile> {
+    Probe::open(path)
         .map_err(|e| Error::msg(format!("无法打开音频：{e}")))?
+        .options(options)
         .read()
-        .map_err(|e| Error::msg(format!("无法读取标签：{e}")))?;
+        .map_err(tag_err)
+}
+
+fn read_patched(path: &Path, err: lofty::error::LoftyError) -> Result<TaggedFile> {
+    let bytes = fs::read(path).map_err(|e| Error::msg(format!("无法打开音频：{e}")))?;
+    let Some(patched) = patch_undecodable_text(&bytes) else {
+        return Err(tag_err(err));
+    };
+    let mut probe = Probe::new(Cursor::new(patched)).options(ParseOptions::new());
+    if let Some(kind) = FileType::from_path(path) {
+        probe = probe.set_file_type(kind);
+    }
+    match probe.read() {
+        Ok(tagged) => Ok(tagged),
+        Err(err) if bad_timestamp(&err) => {
+            let bytes = fs::read(path).map_err(|e| Error::msg(format!("无法打开音频：{e}")))?;
+            let patched = patch_undecodable_text(&bytes).unwrap_or(bytes);
+            let mut probe = Probe::new(Cursor::new(patched)).options(relaxed_options());
+            if let Some(kind) = FileType::from_path(path) {
+                probe = probe.set_file_type(kind);
+            }
+            probe.read().map_err(tag_err)
+        }
+        Err(err) => Err(tag_err(err)),
+    }
+}
+
+fn read_audio<T>(
+    path: &Path,
+    read_file: impl Fn(&mut fs::File, ParseOptions) -> lofty::error::Result<T>,
+    read_cursor: impl Fn(&mut Cursor<Vec<u8>>, ParseOptions) -> lofty::error::Result<T>,
+) -> Result<T> {
+    let mut input = fs::File::open(path).map_err(|e| Error::msg(format!("无法打开音频：{e}")))?;
+    match read_file(&mut input, ParseOptions::new()) {
+        Ok(value) => Ok(value),
+        Err(err) if bad_timestamp(&err) => {
+            let mut input =
+                fs::File::open(path).map_err(|e| Error::msg(format!("无法打开音频：{e}")))?;
+            read_file(&mut input, relaxed_options()).map_err(tag_err)
+        }
+        Err(err) if undecodable_text(&err) => {
+            let bytes = fs::read(path).map_err(|e| Error::msg(format!("无法打开音频：{e}")))?;
+            let Some(patched) = patch_undecodable_text(&bytes) else {
+                return Err(tag_err(err));
+            };
+            let mut cursor = Cursor::new(patched);
+            match read_cursor(&mut cursor, ParseOptions::new()) {
+                Ok(value) => Ok(value),
+                Err(err) if bad_timestamp(&err) => {
+                    cursor.set_position(0);
+                    read_cursor(&mut cursor, relaxed_options()).map_err(tag_err)
+                }
+                Err(err) => Err(tag_err(err)),
+            }
+        }
+        Err(err) => Err(tag_err(err)),
+    }
+}
+
+macro_rules! read_kind {
+    ($path:expr, $ty:ty) => {
+        read_audio(
+            $path,
+            |file, options| <$ty>::read_from(file, options),
+            |cursor, options| <$ty>::read_from(cursor, options),
+        )
+    };
+}
+
+fn relaxed_options() -> ParseOptions {
+    ParseOptions::new().parsing_mode(ParsingMode::Relaxed)
+}
+
+fn tag_err(err: lofty::error::LoftyError) -> Error {
+    Error::msg(format!("无法读取标签：{err}"))
+}
+
+fn bad_timestamp(err: &lofty::error::LoftyError) -> bool {
+    matches!(err.kind(), lofty::error::ErrorKind::BadTimestamp(_))
+}
+
+fn undecodable_text(err: &lofty::error::LoftyError) -> bool {
+    matches!(
+        err.kind(),
+        lofty::error::ErrorKind::TextDecode(message)
+            if message.contains("invalid byte order mark")
+                || message.contains("Expected a UTF-8 string")
+    )
+}
+
+// 只改内存里的 ID3。UTF-16 没有字节序时能判断就补上，否则丢掉。
+// 标成 UTF-8 但字节不合法的帧直接丢掉，避免把乱码写回文件。
+fn patch_undecodable_text(file: &[u8]) -> Option<Vec<u8>> {
+    let head = &file[..file.len().min(1027)];
+    let start = head.windows(3).position(|window| window == b"ID3")?;
+    if file.len() < start + 10 {
+        return None;
+    }
+    let header = &file[start..start + 10];
+    let major = header[3];
+    if major != 3 && major != 4 {
+        return None;
+    }
+    let flags = header[5];
+    if flags & 0x40 != 0 || (major == 4 && flags & 0x10 != 0) {
+        return None;
+    }
+    let tag_size = synchsafe(&header[6..10])?;
+    let tag_end = start + 10 + tag_size;
+    if tag_end > file.len() {
+        return None;
+    }
+    let mut body = file[start + 10..tag_end].to_vec();
+    if flags & 0x80 != 0 {
+        body = deunsync(&body);
+    }
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    let mut changed = false;
+    while offset + 10 <= body.len() {
+        let id = body[offset..offset + 4].to_vec();
+        if id.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        if !id
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        {
+            return None;
+        }
+        let size = if major == 4 {
+            synchsafe(&body[offset + 4..offset + 8])?
+        } else {
+            u32::from_be_bytes(body[offset + 4..offset + 8].try_into().ok()?) as usize
+        };
+        let frame_flags = [body[offset + 8], body[offset + 9]];
+        let data_end = offset + 10 + size;
+        if data_end > body.len() {
+            return None;
+        }
+        let data = body[offset + 10..data_end].to_vec();
+        offset = data_end;
+        if compressed_or_encrypted(major, frame_flags) {
+            frames.push((id, frame_flags, data));
+            continue;
+        }
+        match repair_frame(&id, &data) {
+            FrameRepair::Keep => frames.push((id, frame_flags, data)),
+            FrameRepair::Replace(next) => {
+                changed = true;
+                frames.push((id, frame_flags, next));
+            }
+            FrameRepair::Drop => changed = true,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut tag_body = Vec::new();
+    for (id, frame_flags, data) in frames {
+        tag_body.extend(id);
+        if major == 4 {
+            tag_body.extend(encode_synchsafe(data.len())?);
+        } else {
+            tag_body.extend(u32::try_from(data.len()).ok()?.to_be_bytes());
+        }
+        tag_body.extend(frame_flags);
+        tag_body.extend(data);
+    }
+    let body_len = tag_body.len();
+    let total = body_len.max(tag_size);
+    let mut out = Vec::with_capacity(file.len() - tag_size + total);
+    out.extend_from_slice(&file[..start]);
+    out.extend_from_slice(b"ID3");
+    out.push(major);
+    out.push(header[4]);
+    out.push(flags & !0x80);
+    out.extend(encode_synchsafe(total)?);
+    out.extend(tag_body);
+    out.resize(out.len() + total - body_len, 0);
+    out.extend_from_slice(&file[tag_end..]);
+    Some(out)
+}
+
+enum FrameRepair {
+    Keep,
+    Replace(Vec<u8>),
+    Drop,
+}
+
+fn repair_frame(id: &[u8], data: &[u8]) -> FrameRepair {
+    let Ok(id) = std::str::from_utf8(id) else {
+        return FrameRepair::Keep;
+    };
+    if matches!(id, "COMM" | "USLT") {
+        return repair_language_frame(data);
+    }
+    if id == "TXXX" {
+        return repair_described_frame(data);
+    }
+    if id.starts_with('T') && !matches!(id, "TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG") {
+        return repair_text_frame(data);
+    }
+    if matches!(id, "TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG") {
+        return drop_bad_utf8(data);
+    }
+    if matches!(id, "TIPL" | "TMCL") {
+        return if data.first() == Some(&3) && !utf8_parts(&data[1..]) {
+            FrameRepair::Drop
+        } else {
+            FrameRepair::Keep
+        };
+    }
+    if id == "APIC" {
+        return repair_picture(data);
+    }
+    FrameRepair::Keep
+}
+
+fn drop_bad_utf8(data: &[u8]) -> FrameRepair {
+    if data.first() == Some(&3) && !valid_utf8(&data[1..]) {
+        FrameRepair::Drop
+    } else {
+        FrameRepair::Keep
+    }
+}
+
+fn repair_text_frame(data: &[u8]) -> FrameRepair {
+    if data.first() == Some(&3) {
+        return drop_bad_utf8(data);
+    }
+    if data.first() != Some(&1) {
+        return FrameRepair::Keep;
+    }
+    let text = &data[1..];
+    if text.is_empty() || has_bom(text) {
+        return FrameRepair::Keep;
+    }
+    let Some(le) = likely_le(text) else {
+        return FrameRepair::Drop;
+    };
+    if !utf16_ok(text, le) {
+        return FrameRepair::Drop;
+    }
+    insert_bom(data, 1, bom_of(le))
+}
+
+fn repair_language_frame(data: &[u8]) -> FrameRepair {
+    if data.len() < 4 {
+        return FrameRepair::Keep;
+    }
+    if data[0] == 3 {
+        return if utf8_parts(&data[4..]) {
+            FrameRepair::Keep
+        } else {
+            FrameRepair::Drop
+        };
+    }
+    if data[0] != 1 {
+        return FrameRepair::Keep;
+    }
+    let Some((content_at, description_bom)) = utf16_terminated(&data[4..]) else {
+        return FrameRepair::Drop;
+    };
+    let content = &data[4 + content_at..];
+    if content.is_empty() || has_bom(content) {
+        return FrameRepair::Keep;
+    }
+    let le = match description_bom {
+        Some(bom) => bom == [0xFF, 0xFE],
+        None => likely_le(content).unwrap_or(true),
+    };
+    if !utf16_ok(content, le) {
+        return FrameRepair::Drop;
+    }
+    insert_bom(data, 4 + content_at, bom_of(le))
+}
+
+fn repair_described_frame(data: &[u8]) -> FrameRepair {
+    if data.first() == Some(&3) {
+        return if utf8_parts(&data[1..]) {
+            FrameRepair::Keep
+        } else {
+            FrameRepair::Drop
+        };
+    }
+    if data.first() != Some(&1) {
+        return FrameRepair::Keep;
+    }
+    if utf16_terminated(&data[1..]).is_some() {
+        FrameRepair::Keep
+    } else {
+        FrameRepair::Drop
+    }
+}
+
+// 描述不是合法 UTF-8 时改成空串。封面字节留在原来的终止符后面。
+fn repair_picture(data: &[u8]) -> FrameRepair {
+    if data.first() != Some(&3) {
+        return FrameRepair::Keep;
+    }
+    let Some(mime_end) = data[1..].iter().position(|byte| *byte == 0) else {
+        return FrameRepair::Keep;
+    };
+    let desc_at = mime_end + 3;
+    if desc_at >= data.len() {
+        return FrameRepair::Keep;
+    }
+    let desc = &data[desc_at..];
+    let term = desc.iter().position(|byte| *byte == 0);
+    let text_end = term.unwrap_or(desc.len());
+    if valid_utf8(&desc[..text_end]) {
+        return FrameRepair::Keep;
+    }
+    let mut next = data[..desc_at].to_vec();
+    next.push(0);
+    if let Some(end) = term {
+        next.extend_from_slice(&desc[end + 1..]);
+    }
+    FrameRepair::Replace(next)
+}
+
+fn valid_utf8(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok()
+}
+
+fn utf8_parts(bytes: &[u8]) -> bool {
+    bytes.split(|byte| *byte == 0).all(valid_utf8)
+}
+
+fn insert_bom(data: &[u8], at: usize, bom: [u8; 2]) -> FrameRepair {
+    let mut next = Vec::with_capacity(data.len() + 2);
+    next.extend_from_slice(&data[..at]);
+    next.extend(bom);
+    next.extend_from_slice(&data[at..]);
+    FrameRepair::Replace(next)
+}
+
+fn utf16_terminated(bytes: &[u8]) -> Option<(usize, Option<[u8; 2]>)> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    if bytes[0] == 0 && bytes[1] == 0 {
+        return Some((2, None));
+    }
+    let bom = if bytes.starts_with(&[0xFF, 0xFE]) {
+        [0xFF, 0xFE]
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        [0xFE, 0xFF]
+    } else {
+        return None;
+    };
+    let mut index = 2;
+    while index + 1 < bytes.len() {
+        if bytes[index] == 0 && bytes[index + 1] == 0 {
+            return Some((index + 2, Some(bom)));
+        }
+        index += 2;
+    }
+    None
+}
+
+fn has_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+fn bom_of(le: bool) -> [u8; 2] {
+    if le {
+        [0xFF, 0xFE]
+    } else {
+        [0xFE, 0xFF]
+    }
+}
+
+fn likely_le(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut le = 0;
+    let mut be = 0;
+    for pair in bytes.chunks_exact(2) {
+        if pair[1] == 0 {
+            le += 1;
+        }
+        if pair[0] == 0 {
+            be += 1;
+        }
+    }
+    if le == 0 && be == 0 {
+        return None;
+    }
+    Some(le >= be)
+}
+
+fn utf16_ok(bytes: &[u8], le: bool) -> bool {
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return false;
+    }
+    let encoding = if le {
+        encoding_rs::UTF_16LE
+    } else {
+        encoding_rs::UTF_16BE
+    };
+    let (_, _, had_errors) = encoding.decode(bytes);
+    !had_errors
+}
+
+fn compressed_or_encrypted(major: u8, flags: [u8; 2]) -> bool {
+    if major == 4 {
+        flags[1] & 0b0000_1111 != 0 || flags[1] & 0b0100_0000 != 0
+    } else {
+        flags[1] & 0b1110_0000 != 0
+    }
+}
+
+fn deunsync(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        out.push(bytes[index]);
+        if bytes[index] == 0xFF && index + 1 < bytes.len() && bytes[index + 1] == 0x00 {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
+fn synchsafe(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 4 || bytes.iter().any(|byte| byte & 0x80 != 0) {
+        return None;
+    }
+    Some(
+        ((bytes[0] as usize) << 21)
+            | ((bytes[1] as usize) << 14)
+            | ((bytes[2] as usize) << 7)
+            | bytes[3] as usize,
+    )
+}
+
+fn encode_synchsafe(size: usize) -> Option<[u8; 4]> {
+    if size > 0x0FFF_FFFF {
+        return None;
+    }
+    Some([
+        ((size >> 21) & 0x7F) as u8,
+        ((size >> 14) & 0x7F) as u8,
+        ((size >> 7) & 0x7F) as u8,
+        (size & 0x7F) as u8,
+    ])
+}
+
+pub fn read_tags(path: &Path) -> Result<ReadTags> {
+    let tagged = read_tagged(path)?;
     let duration_ms = tagged.properties().duration().as_millis() as u64;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let mut out = ReadTags {
@@ -94,7 +565,7 @@ pub fn file_can_store_rating(path: &str) -> bool {
 // 喜欢写成各格式里 foobar 和 MusicBee 都认的 5 星，取消喜欢则删掉这些评分。
 // 写不进评分的格式不改文件。
 pub fn write_rating(path: &Path, liked: bool) -> Result<()> {
-    let tagged = Probe::open(path)?.read()?;
+    let tagged = read_tagged(path)?;
     match tagged.file_type() {
         FileType::Mpeg | FileType::Aac | FileType::Wav | FileType::Aiff => {
             write_id3_rating(path, tagged.file_type(), liked)
@@ -141,10 +612,9 @@ fn write_text_rating(
 }
 
 fn write_id3_rating(path: &Path, file_type: FileType, liked: bool) -> Result<()> {
-    let options = ParseOptions::new();
     match file_type {
         FileType::Mpeg => {
-            let mut audio = MpegFile::read_from(&mut fs::File::open(path)?, options)?;
+            let mut audio = read_kind!(path, MpegFile)?;
             let tag = popped(audio.id3v2(), liked);
             audio.set_id3v2(tag);
             replace_file(path, |file| {
@@ -153,7 +623,7 @@ fn write_id3_rating(path: &Path, file_type: FileType, liked: bool) -> Result<()>
             })
         }
         FileType::Aac => {
-            let mut audio = AacFile::read_from(&mut fs::File::open(path)?, options)?;
+            let mut audio = read_kind!(path, AacFile)?;
             let tag = popped(audio.id3v2(), liked);
             audio.set_id3v2(tag);
             replace_file(path, |file| {
@@ -162,7 +632,7 @@ fn write_id3_rating(path: &Path, file_type: FileType, liked: bool) -> Result<()>
             })
         }
         FileType::Wav => {
-            let mut audio = WavFile::read_from(&mut fs::File::open(path)?, options)?;
+            let mut audio = read_kind!(path, WavFile)?;
             let tag = popped(audio.id3v2(), liked);
             audio.set_id3v2(tag);
             replace_file(path, |file| {
@@ -171,7 +641,7 @@ fn write_id3_rating(path: &Path, file_type: FileType, liked: bool) -> Result<()>
             })
         }
         FileType::Aiff => {
-            let mut audio = AiffFile::read_from(&mut fs::File::open(path)?, options)?;
+            let mut audio = read_kind!(path, AiffFile)?;
             let tag = popped(audio.id3v2(), liked);
             audio.set_id3v2(tag);
             replace_file(path, |file| {
@@ -197,7 +667,7 @@ fn popped(existing: Option<&Id3v2Tag>, liked: bool) -> Id3v2Tag {
 }
 
 pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<()> {
-    let mut tagged = Probe::open(path)?.read()?;
+    let mut tagged = read_tagged(path)?;
     if tagged.primary_tag_mut().is_none() {
         let tag_type = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(tag_type));
@@ -236,7 +706,7 @@ pub fn write_tags(path: &Path, edit: &TagEdit) -> Result<()> {
 }
 
 pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tagged = Probe::open(path)?.read()?;
+    let mut tagged = read_tagged(path)?;
     if tagged.primary_tag_mut().is_none() {
         let tag_type = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(tag_type));
@@ -258,7 +728,7 @@ pub fn write_cover(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn write_lyrics_tag(path: &Path, lyrics: &str) -> Result<()> {
-    let mut tagged = Probe::open(path)?.read()?;
+    let mut tagged = read_tagged(path)?;
     if tagged.primary_tag_mut().is_none() {
         let tag_type = tagged.primary_tag_type();
         tagged.insert_tag(Tag::new(tag_type));
@@ -347,21 +817,11 @@ fn stars_of_file(path: &Path, tagged: &TaggedFile) -> Result<(bool, u8)> {
 }
 
 fn id3_stars(path: &Path, file_type: FileType) -> Result<Option<u8>> {
-    let options = ParseOptions::new();
-    let mut input = fs::File::open(path)?;
     let stars = match file_type {
-        FileType::Mpeg => MpegFile::read_from(&mut input, options)?
-            .id3v2()
-            .map(stars_in_id3),
-        FileType::Aac => AacFile::read_from(&mut input, options)?
-            .id3v2()
-            .map(stars_in_id3),
-        FileType::Wav => WavFile::read_from(&mut input, options)?
-            .id3v2()
-            .map(stars_in_id3),
-        FileType::Aiff => AiffFile::read_from(&mut input, options)?
-            .id3v2()
-            .map(stars_in_id3),
+        FileType::Mpeg => read_kind!(path, MpegFile)?.id3v2().map(stars_in_id3),
+        FileType::Aac => read_kind!(path, AacFile)?.id3v2().map(stars_in_id3),
+        FileType::Wav => read_kind!(path, WavFile)?.id3v2().map(stars_in_id3),
+        FileType::Aiff => read_kind!(path, AiffFile)?.id3v2().map(stars_in_id3),
         _ => None,
     };
     Ok(stars)

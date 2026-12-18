@@ -121,12 +121,28 @@ fn handle(
         Job::Command(Cmd::AddTo(id, tracks)) => db.add_to_playlist(id, &tracks)?,
         Job::Command(Cmd::RemoveFrom(id, tracks)) => db.remove_from_playlist(id, &tracks)?,
         Job::Command(Cmd::Export(path)) => {
-            let report = shared.lock().unwrap().library.export_metadata(&path)?;
-            events.send(Event::Metadata(format!("已导出 {} 首", report.tracks)));
+            match shared.lock().unwrap().library.export_metadata(&path) {
+                Ok(report) => {
+                    events.send(Event::Metadata(format!("已导出 {} 首", report.tracks)));
+                }
+                Err(err) => {
+                    let text = err.to_string();
+                    events.send(Event::Metadata(text.clone()));
+                    events.send(Event::Error(text));
+                }
+            }
             return Ok(false);
         }
         Job::Command(Cmd::Import(path)) => {
-            let report = shared.lock().unwrap().library.import_metadata(&path)?;
+            let report = match shared.lock().unwrap().library.import_metadata(&path) {
+                Ok(report) => report,
+                Err(err) => {
+                    let text = err.to_string();
+                    events.send(Event::Metadata(text.clone()));
+                    events.send(Event::Error(text));
+                    return Ok(false);
+                }
+            };
             let mut text = format!(
                 "已补上 {} 首，未改 {} 首，跳过 {} 首，失败 {} 首",
                 report.filled, report.unchanged, report.skipped, report.failed

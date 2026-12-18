@@ -2,133 +2,7 @@ use super::*;
 use quxia_core::effects::{Effects, Preset, FREQUENCIES};
 use quxia_core::{AudioInfo, AudioSettings};
 
-impl PlayerApp {
-    pub(super) fn audio_button(&mut self, ui: &mut Ui, at: Pos2) {
-        let fx = self.settings.audio.effects;
-        let mode = if fx.enabled {
-            fx.preset.label()
-        } else {
-            "原音"
-        };
-        let tip = self.player.audio.as_ref().map_or_else(
-            || format!("音质与音效 · {mode}"),
-            |info| {
-                format!(
-                    "音质与音效 · {}  {}k · {mode}",
-                    info.format,
-                    info.source_rate as f32 / 1000.
-                )
-            },
-        );
-        if icon(ui, at, ph::EQUALIZER, &tip, fx.enabled || self.audio_open) {
-            self.audio_open = !self.audio_open;
-            if self.audio_open {
-                self.audio_advanced = false;
-                self.send(Cmd::OutputDevices);
-            }
-        }
-    }
-
-    pub(super) fn audio_page(&mut self, ui: &mut Ui) {
-        let area = ui.max_rect();
-        let compact = area.height() < 520.;
-        let padding = if area.width() < 660. { 16. } else { 28. };
-        let width = (area.width() - 2. * padding).min(960.);
-        let x = area.center().x - width / 2.;
-        let header = if compact { 50. } else { 68. };
-        let back = rect(x, (header - 32.) / 2., 78., 32.);
-        let id = ui.id().with("back");
-        // 只在重新进入时回到页首，不干扰调音过程中的滚动位置。
-        let entering = ui.ctx().read_response(id).is_none();
-        let response = ui
-            .interact(back, id, Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "返回"));
-        ui.painter().rect_filled(
-            back,
-            8.,
-            if response.hovered() || response.has_focus() {
-                line()
-            } else {
-                raised()
-            },
-        );
-        center(
-            ui,
-            rect(x + 8., back.top(), 24., 32.),
-            ph::ARROW_LEFT,
-            17.,
-            ink(),
-        );
-        center(ui, rect(x + 32., back.top(), 36., 32.), "返回", 14., ink());
-        if response.clicked() {
-            self.audio_open = false;
-        }
-        text(
-            ui,
-            rect(x + 96., 0., 160., header),
-            "音质与音效",
-            22.,
-            ink(),
-        );
-        if width > 500. {
-            ui.painter().text(
-                pos2(x + width, header / 2.),
-                Align2::RIGHT_CENTER,
-                "调整后自动保存",
-                FontId::proportional(13.),
-                muted(),
-            );
-        }
-
-        let mut body = sub(
-            ui,
-            rect(x, header, width + 12., area.height() - header),
-            "audio-settings",
-        );
-        body.spacing_mut().interact_size.y = 28.;
-        body.spacing_mut().scroll.dormant_handle_opacity = 0.45;
-        body.spacing_mut().item_spacing = vec2(
-            if width < 600. { 7. } else { 12. },
-            if compact { 3. } else { 7. },
-        );
-        let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
-        if entering {
-            scroll = scroll.vertical_scroll_offset(0.);
-        }
-        let settings = &mut self.settings.audio;
-        let before = settings.clone();
-        let refresh = scroll
-            .show(&mut body, |ui| {
-                ui.set_width(width);
-                effects_panel(ui, &mut settings.effects, &mut self.audio_advanced, compact);
-                ui.add_space(10.);
-                let refresh = output_panel(
-                    ui,
-                    settings,
-                    &self.output_devices,
-                    self.player.audio.as_ref(),
-                );
-                ui.add_space(18.);
-                refresh
-            })
-            .inner;
-        let changed = before != *settings;
-        let save = !ui.input(|i| i.pointer.primary_down()) || !self.audio_open;
-        if changed || (self.audio_dirty && save) {
-            self.audio_dirty = !save;
-            self.send(Cmd::Audio {
-                settings: self.settings.audio.clone(),
-                save,
-            });
-        }
-        if refresh {
-            self.send(Cmd::OutputDevices);
-        }
-    }
-}
-
-fn output_panel(
+pub(crate) fn output_panel(
     ui: &mut Ui,
     settings: &mut AudioSettings,
     devices: &[String],
@@ -304,7 +178,7 @@ fn switch_row(ui: &mut Ui, label: &str, hint: &str, value: &mut bool, master: bo
     response.clicked() && *value
 }
 
-fn effects_panel(ui: &mut Ui, fx: &mut Effects, advanced: &mut bool, compact: bool) {
+pub(crate) fn effects_panel(ui: &mut Ui, fx: &mut Effects, advanced: &mut bool, compact: bool) {
     let narrow = ui.available_width() < 500.;
     let gap = if compact { 0. } else { 8. };
     switch_row(
