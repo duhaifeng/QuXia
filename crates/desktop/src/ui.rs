@@ -489,7 +489,7 @@ impl PlayerApp {
                 if ui
                     .put(
                         Rect::from_center_size(c + vec2(0., 47.), vec2(145., 36.)),
-                        Button::new(RichText::new(action).color(bg()))
+                        Button::new(RichText::new(action).color(on_mint()))
                             .fill(mint())
                             .corner_radius(9.),
                     )
@@ -579,7 +579,7 @@ impl PlayerApp {
                         let cell = rect(x + offset, row.top(), width - 10., ROW);
                         match key {
                             Column::Number => {
-                                let nr = rect(x, row.top(), 44., ROW);
+                                let nr = rect(x + offset, row.top(), width, ROW);
                                 if active {
                                     center(
                                         ui,

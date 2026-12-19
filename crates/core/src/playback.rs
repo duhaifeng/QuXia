@@ -16,9 +16,16 @@ mod resample;
 pub use output::output_devices;
 
 pub(crate) enum Command {
-    Play { tracks: Vec<Track>, index: usize },
-    // 重新打开时载入上次的歌，停在保存的进度上，不自动出声。
-    Cue { track: Track, offset_ms: u64 },
+    Play {
+        tracks: Vec<Track>,
+        index: usize,
+    },
+    // 重新打开时载入上次的队列，停在保存的那一首和进度上，不自动出声。
+    Cue {
+        tracks: Vec<Track>,
+        index: usize,
+        offset_ms: u64,
+    },
     Relocate(i64, String),
     Remove(HashSet<i64>),
     Toggle,
@@ -54,8 +61,12 @@ impl Player {
             .map_err(|e| Error::msg(e.to_string()))
     }
 
-    pub(crate) fn cue(&self, track: Track, offset_ms: u64) -> Result<()> {
-        self.send(Command::Cue { track, offset_ms })
+    pub(crate) fn cue(&self, tracks: Vec<Track>, index: usize, offset_ms: u64) -> Result<()> {
+        self.send(Command::Cue {
+            tracks,
+            index,
+            offset_ms,
+        })
     }
 
     pub fn toggle(&self) -> Result<()> {
@@ -171,11 +182,15 @@ impl AudioState {
                 self.sink = None;
                 self.start_current(0, false);
             }
-            Command::Cue { track, offset_ms } => {
-                self.queue = vec![track];
+            Command::Cue {
+                tracks,
+                index,
+                offset_ms,
+            } => {
+                self.queue = tracks;
                 self.info = None;
                 self.history.clear();
-                self.index = Some(0);
+                self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
                 self.sink = None;
                 self.start_current(offset_ms, true);
             }
@@ -968,7 +983,8 @@ mod tests {
         write_long_wav(&path, 30);
         let mut state = AudioState::new(idle);
         state.handle(Command::Cue {
-            track: long_track(&path, 30),
+            tracks: vec![long_track(&path, 30)],
+            index: 0,
             offset_ms: 12_500,
         });
         let snapshot = state.snapshot();

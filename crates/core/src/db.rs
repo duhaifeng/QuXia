@@ -643,32 +643,47 @@ impl Database {
         Ok(())
     }
 
-    pub fn playback(&self) -> Result<Option<(i64, u64)>> {
+    pub fn playback(&self) -> Result<Option<(i64, u64, Vec<i64>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT key, value FROM settings WHERE key IN ('playback_track', 'playback_position_ms')",
+            "SELECT key, value FROM settings WHERE key IN ('playback_track', 'playback_position_ms', 'playback_queue')",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut track = None;
         let mut position_ms = 0;
+        let mut queue = Vec::new();
         for row in rows {
             let (key, value) = row?;
             match key.as_str() {
                 "playback_track" => track = value.parse().ok(),
                 "playback_position_ms" => position_ms = value.parse().unwrap_or(0),
+                "playback_queue" => {
+                    queue = value.split(',').filter_map(|id| id.parse().ok()).collect();
+                }
                 _ => {}
             }
         }
-        Ok(track.map(|id| (id, position_ms)))
+        Ok(track.map(|id| (id, position_ms, queue)))
     }
 
-    pub fn save_playback(&self, track_id: Option<i64>, position_ms: u64) -> Result<()> {
+    pub fn save_playback(
+        &self,
+        track_id: Option<i64>,
+        position_ms: u64,
+        queue: &[i64],
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         if let Some(id) = track_id {
+            let queued = queue
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
             for (key, value) in [
                 ("playback_track", id.to_string()),
                 ("playback_position_ms", position_ms.to_string()),
+                ("playback_queue", queued),
             ] {
                 tx.execute(
                     "INSERT INTO settings(key, value) VALUES (?1, ?2)
@@ -678,7 +693,7 @@ impl Database {
             }
         } else {
             tx.execute(
-                "DELETE FROM settings WHERE key IN ('playback_track', 'playback_position_ms')",
+                "DELETE FROM settings WHERE key IN ('playback_track', 'playback_position_ms', 'playback_queue')",
                 [],
             )?;
         }

@@ -1,11 +1,13 @@
 mod browser;
 mod dialogs;
+mod media_keys;
 mod theme;
 mod ui;
 mod worker;
 
 use browser::{Browser, Column, Source};
 use eframe::egui;
+use media_keys::{transport_for, MediaKeys, Transport};
 use quxia_core::{Library, LyricsPayload, PlayerSnapshot, Settings, Track};
 use std::{
     sync::mpsc::{Receiver, Sender},
@@ -38,7 +40,9 @@ fn main() -> eframe::Result {
             let readonly = std::env::var("QUXIA_READ_ONLY").as_deref() == Ok("1");
             let (tx, rx, worker) = worker::start(cc.egui_ctx.clone(), dir, readonly);
             playback_worker = Some(worker);
-            Ok(Box::new(PlayerApp::new(tx, rx, readonly)))
+            let mut app = PlayerApp::new(tx, rx, readonly);
+            app.media_keys = MediaKeys::attach(cc.egui_ctx.clone());
+            Ok(Box::new(app))
         }),
     );
     // 窗口释放命令发送端后，播放线程才会写入最后的进度。
@@ -77,6 +81,7 @@ struct PlayerApp {
     output_devices: Vec<String>,
     audio_dirty: bool,
     revealed: Option<i64>,
+    media_keys: Option<MediaKeys>,
 }
 
 impl PlayerApp {
@@ -117,6 +122,7 @@ impl PlayerApp {
             output_devices: Vec::new(),
             audio_dirty: false,
             revealed: None,
+            media_keys: None,
         }
     }
 
@@ -224,6 +230,26 @@ impl PlayerApp {
         }
     }
 
+    // 系统媒体键不进窗口，从 MPRIS 收。播放中的 Play、暂停中的 Pause 不再翻一次状态。
+    fn handle_media_keys(&mut self) {
+        let commands = self
+            .media_keys
+            .as_ref()
+            .map(|keys| std::iter::from_fn(|| keys.poll()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if let Some(keys) = &mut self.media_keys {
+            keys.sync(&self.player, self.playing_track.as_ref());
+        }
+        for command in commands {
+            match transport_for(command, self.player.playing) {
+                Some(Transport::Toggle) => self.toggle(),
+                Some(Transport::Next) => self.send(Cmd::Next),
+                Some(Transport::Previous) => self.send(Cmd::Prev),
+                None => {}
+            }
+        }
+    }
+
     fn reveal_current(&mut self) {
         let Some(id) = self.player.track_id else {
             return;
@@ -239,6 +265,7 @@ impl PlayerApp {
 impl eframe::App for PlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.handle_media_keys();
         if self.seek_pending
             && self
                 .seek_deadline
@@ -1053,5 +1080,63 @@ mod tests {
         ));
         let list = click("返回");
         assert!(shown(&list, "晴天") && !shown(&list, "启用音效"));
+    }
+
+    #[test]
+    fn track_number_sits_beside_the_like_icon() {
+        use egui::{vec2, Context, Pos2, RawInput, Rect};
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let (tx, _commands) = std::sync::mpsc::channel();
+        let (_events, rx) = std::sync::mpsc::channel();
+        let mut app = PlayerApp::new(tx, rx, true);
+        app.loading = false;
+        let mut track = song(1, "绽放");
+        track.track_number = Some(45);
+        app.view.replace(Catalog {
+            tracks: vec![track],
+            ..Default::default()
+        });
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| app.layout(ui));
+            },
+        );
+        let texts: Vec<(String, Rect)> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.text().to_string(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let number = texts
+            .iter()
+            .find(|(label, _)| label == "45")
+            .expect("歌曲行应画出曲号")
+            .1;
+        let hearts: Vec<Rect> = texts
+            .iter()
+            .filter(|(label, rect)| {
+                label == egui_phosphor::regular::HEART
+                    && rect.center().y >= number.top()
+                    && rect.center().y <= number.bottom()
+            })
+            .map(|(_, rect)| *rect)
+            .collect();
+        assert_eq!(hearts.len(), 1, "曲号这一行应只有一颗喜欢图标");
+        let heart = hearts[0];
+        assert!(
+            number.left() >= heart.right() - 1.,
+            "曲号画进了喜欢图标：曲号 {number:?}，图标 {heart:?}"
+        );
     }
 }

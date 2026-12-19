@@ -83,21 +83,16 @@ impl PlayerApp {
             } else {
                 "播放  Space"
             });
-        ui.painter().circle_filled(
-            circle,
-            21.,
-            if play.hovered() || play.has_focus() {
-                ink()
-            } else {
-                mint()
-            },
-        );
+        let hot = play.hovered() || play.has_focus();
+        ui.painter()
+            .circle_filled(circle, 21., if hot { ink() } else { mint() });
+        let mark = if hot { bg() } else { on_mint() };
         if self.player.playing {
             for x in [-4.5, 4.5] {
                 ui.painter().rect_filled(
                     Rect::from_center_size(circle + vec2(x, 0.), vec2(4.5, 16.)),
                     1.5,
-                    bg(),
+                    mark,
                 );
             }
         } else {
@@ -107,7 +102,7 @@ impl PlayerApp {
                     circle + vec2(10., 0.),
                     circle + vec2(-5., 9.),
                 ],
-                bg(),
+                mark,
                 Stroke::NONE,
             ));
         }

@@ -174,7 +174,11 @@ fn switch_row(ui: &mut Ui, label: &str, hint: &str, value: &mut bool, master: bo
     let track = rect(r.right() - 52., y - 10., 38., 20.);
     p.rect_filled(track, 10., if *value { mint() } else { dim() });
     let t = ui.ctx().animate_bool(response.id, *value);
-    p.circle_filled(pos2(track.left() + 10. + t * 18., y), 7., panel());
+    p.circle_filled(
+        pos2(track.left() + 10. + t * 18., y),
+        7.,
+        if *value { on_mint() } else { panel() },
+    );
     response.clicked() && *value
 }
 

@@ -402,15 +402,83 @@ fn enrichment_rechecks_local_edits_and_only_fills_missing_fields() {
 }
 
 #[test]
+fn restored_queue_keeps_the_songs_around_the_current_one() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    fs::create_dir_all(&music).unwrap();
+    for name in ["a.wav", "b.wav", "c.wav"] {
+        write_wav(&music.join(name));
+    }
+    let data = dir.path().join("data");
+    let library = Library::open(data.clone()).unwrap();
+    library.add_root(music.to_str().unwrap()).unwrap();
+    let ids: Vec<i64> = library
+        .query_tracks(&TrackQuery {
+            sort: Some("file_name".into()),
+            ..TrackQuery::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|track| track.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    library.play_tracks(&ids, Some(ids[1])).unwrap();
+    library.save_playback(ids[1], 0).unwrap();
+    drop(library);
+
+    let library = Library::open(data).unwrap();
+    let snapshot = library.restore_playback().unwrap();
+    assert_eq!(snapshot.track_id, Some(ids[1]));
+    assert_eq!(snapshot.queue, ids);
+    assert_eq!(snapshot.queue_index, Some(1));
+    assert!(!snapshot.playing);
+    assert_eq!(library.next_track().unwrap().track_id, Some(ids[2]));
+    assert_eq!(library.prev_track().unwrap().track_id, Some(ids[1]));
+    assert_eq!(library.prev_track().unwrap().track_id, Some(ids[0]));
+}
+
+#[test]
+fn restored_queue_skips_a_song_removed_before_restart() {
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    fs::create_dir_all(&music).unwrap();
+    for name in ["a.wav", "b.wav", "c.wav"] {
+        write_wav(&music.join(name));
+    }
+    let data = dir.path().join("data");
+    let library = Library::open(data.clone()).unwrap();
+    library.add_root(music.to_str().unwrap()).unwrap();
+    let ids: Vec<i64> = library
+        .query_tracks(&TrackQuery {
+            sort: Some("file_name".into()),
+            ..TrackQuery::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|track| track.id)
+        .collect();
+    library.play_tracks(&ids, Some(ids[1])).unwrap();
+    library.save_playback(ids[1], 0).unwrap();
+    library.delete_tracks(&[ids[0]], false).unwrap();
+    drop(library);
+
+    let library = Library::open(data).unwrap();
+    let snapshot = library.restore_playback().unwrap();
+    assert_eq!(snapshot.queue, vec![ids[1], ids[2]]);
+    assert_eq!(snapshot.track_id, Some(ids[1]));
+    assert_eq!(library.next_track().unwrap().track_id, Some(ids[2]));
+}
+
+#[test]
 fn playback_progress_is_kept_until_the_song_disappears() {
     let dir = tempdir().unwrap();
     let data = dir.path().join("data");
     let db = Database::open(&data.join("library.sqlite")).unwrap();
     assert!(db.playback().unwrap().is_none());
-    db.save_playback(Some(3), 15_250).unwrap();
+    db.save_playback(Some(3), 15_250, &[]).unwrap();
     drop(db);
     let db = Database::open(&data.join("library.sqlite")).unwrap();
-    assert_eq!(db.playback().unwrap(), Some((3, 15_250)));
+    assert_eq!(db.playback().unwrap(), Some((3, 15_250, Vec::new())));
     drop(db);
     let lib = Library::open(data.clone()).unwrap();
     let snapshot = lib.restore_playback().unwrap();

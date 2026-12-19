@@ -15,6 +15,7 @@ struct Palette {
     sub: Color32,
     dim: Color32,
     mint: Color32,
+    on_mint: Color32,
     active: Color32,
     selected: Color32,
     danger: Color32,
@@ -30,6 +31,7 @@ const DARK: Palette = Palette {
     sub: Color32::from_rgb(162, 175, 173),
     dim: Color32::from_rgb(131, 146, 146),
     mint: Color32::from_rgb(114, 226, 186),
+    on_mint: Color32::from_rgb(16, 20, 22),
     active: Color32::from_rgb(34, 60, 55),
     selected: Color32::from_rgb(43, 61, 73),
     danger: Color32::from_rgb(255, 142, 132),
@@ -44,8 +46,10 @@ const LIGHT: Palette = Palette {
     text: Color32::from_rgb(28, 36, 34),
     sub: Color32::from_rgb(78, 96, 92),
     dim: Color32::from_rgb(118, 132, 128),
-    mint: Color32::from_rgb(15, 122, 90),
-    active: Color32::from_rgb(214, 236, 226),
+    // 浅底不用青绿色，青色发旧。改成偏嫩的清新绿，色块上的符号用 on_mint。
+    mint: Color32::from_rgb(64, 216, 134),
+    on_mint: Color32::from_rgb(28, 36, 34),
+    active: Color32::from_rgb(222, 251, 236),
     selected: Color32::from_rgb(214, 226, 236),
     danger: Color32::from_rgb(176, 48, 40),
     edge: Color32::from_rgba_unmultiplied_const(0, 0, 0, 36),
@@ -85,6 +89,9 @@ pub fn dim() -> Color32 {
 }
 pub fn mint() -> Color32 {
     current().mint
+}
+pub fn on_mint() -> Color32 {
+    current().on_mint
 }
 pub fn active_fill() -> Color32 {
     current().active
@@ -321,7 +328,7 @@ pub fn artwork(ui: &Ui, r: Rect, cover: Option<&TextureHandle>) {
         }
         p.circle_filled(c, w * 0.145, mint());
         p.circle_stroke(c, w * 0.109, Stroke::new(1_f32, active_fill()));
-        p.circle_filled(c, w * 0.025, bg());
+        p.circle_filled(c, w * 0.025, on_mint());
     }
     p.rect_stroke(
         r,

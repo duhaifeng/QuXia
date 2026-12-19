@@ -180,7 +180,7 @@ fn appearance_section(ui: &mut Ui, scheme: &mut ColorScheme) {
     ui.horizontal(|ui| {
         for (value, label, hint) in [
             (ColorScheme::Dark, "深色", "深底配薄荷绿，适合夜间"),
-            (ColorScheme::Light, "浅色", "浅底配深绿，适合白天"),
+            (ColorScheme::Light, "浅色", "浅底配清新绿，适合白天"),
         ] {
             let selected = *scheme == value;
             let (r, response) = ui.allocate_exact_size(vec2(160., 56.), Sense::click());
@@ -323,6 +323,6 @@ fn library_section(
     ui.painter().circle_filled(
         pos2(track.left() + 10. + t * 18., r.center().y),
         7.,
-        panel(),
+        if on { on_mint() } else { panel() },
     );
 }

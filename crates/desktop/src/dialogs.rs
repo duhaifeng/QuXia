@@ -231,7 +231,12 @@ impl PlayerApp {
             ui.horizontal(|ui| {
                 cancel = ui.button("取消").clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = Button::new(RichText::new(label).color(bg())).fill(if danger {
+                    let button = Button::new(RichText::new(label).color(if danger {
+                        bg()
+                    } else {
+                        on_mint()
+                    }))
+                    .fill(if danger {
                         crate::theme::danger()
                     } else {
                         mint()
