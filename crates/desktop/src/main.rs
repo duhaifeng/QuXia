@@ -20,6 +20,7 @@ fn main() -> eframe::Result {
         .expect("QuXia icon");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            // 只在没有上次记录时用。记下的大小在数据目录的 app.ron，由 eframe 的 persistence 读写。
             .with_inner_size([1180., 760.])
             .with_min_inner_size([820., 540.])
             .with_title("曲匣")
