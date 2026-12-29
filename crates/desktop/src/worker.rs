@@ -79,10 +79,20 @@ impl Current {
     }
 }
 
+// 各线程各用自己的 Library，这里只放需要互相协调的状态，耗时的曲库操作不持锁。
 struct Session {
-    library: Library,
     now: Current,
     settings: Settings,
+}
+
+// 索引线程和播放控制之间的联系。
+#[derive(Clone)]
+struct Links {
+    shared: Arc<Mutex<Session>>,
+    events: Events,
+    media: Sender<Current>,
+    // 改写文件期间持有。退出时置为 true，等这一次写完，也不再开始新的写入。
+    writing: Arc<Mutex<bool>>,
 }
 
 struct Lookup {
@@ -146,14 +156,10 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
     if snapshot.track_id.is_some() {
         now.select(snapshot.track_id);
     }
-    let shared = Arc::new(Mutex::new(Session {
-        library,
-        now,
-        settings,
-    }));
-    let media = media_thread(shared.clone(), events.clone());
+    let shared = Arc::new(Mutex::new(Session { now, settings }));
+    let media = media_thread(library.share()?, shared.clone(), events.clone());
     if snapshot.track_id.is_some() {
-        let _ = media.send(shared.lock().unwrap().now);
+        let _ = media.send(now);
     }
     let (jobs, inbox) = mpsc::channel();
     let (lookups, searches) = mpsc::channel();
@@ -163,7 +169,13 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
         lookup_thread(searches, jobs.clone(), Arc::downgrade(&shared));
         Some(index::watch_thread(jobs.clone(), events.clone()))
     };
-    index::start(inbox, shared.clone(), events.clone(), media.clone(), watch);
+    let links = Links {
+        shared: shared.clone(),
+        events: events.clone(),
+        media: media.clone(),
+        writing: Arc::default(),
+    };
+    index::start(inbox, library.share()?, links.clone(), watch);
 
     const POLL_INTERVAL: Duration = Duration::from_millis(250);
     let mut next_poll: Option<Instant> = None;
@@ -196,29 +208,28 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             Some(Cmd::Play(..) | Cmd::Toggle | Cmd::Prev | Cmd::Next | Cmd::Seek(_))
         );
         let mut session = shared.lock().unwrap();
-        let lib = &session.library;
         let restart = matches!(cmd, Some(Cmd::Play(..) | Cmd::Prev | Cmd::Next));
         let explicit_play = matches!(cmd, Some(Cmd::Play(..)));
         let check_output = matches!(cmd, None | Some(Cmd::Toggle));
         let tick = cmd.is_none();
         let result = match cmd {
-            None => lib.player_snapshot(),
-            Some(Cmd::Play(ids, start)) => match lib.track(start) {
-                Ok(Some(_)) if ids.contains(&start) => lib.play_tracks(&ids, Some(start)),
+            None => library.player_snapshot(),
+            Some(Cmd::Play(ids, start)) => match library.track(start) {
+                Ok(Some(_)) if ids.contains(&start) => library.play_tracks(&ids, Some(start)),
                 Ok(_) => {
                     events.send(Event::Error("目标曲目已不在播放队列或曲库中".into()));
                     continue;
                 }
                 Err(err) => Err(err),
             },
-            Some(Cmd::Toggle) => lib.toggle_playback(),
-            Some(Cmd::Prev) => lib.prev_track(),
-            Some(Cmd::Next) => lib.next_track(),
-            Some(Cmd::Seek(ms)) => lib.seek(ms),
+            Some(Cmd::Toggle) => library.toggle_playback(),
+            Some(Cmd::Prev) => library.prev_track(),
+            Some(Cmd::Next) => library.next_track(),
+            Some(Cmd::Seek(ms)) => library.seek(ms),
             Some(Cmd::Volume(volume)) => {
                 let volume = volume.clamp(0.0, 1.0);
                 session.settings.volume = volume;
-                session.library.set_volume(volume)
+                library.set_volume(volume)
             }
             Some(Cmd::Audio {
                 settings,
@@ -226,7 +237,7 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             }) => {
                 let mut preview = session.settings.audio.clone();
                 preview.effects = settings.effects;
-                if let Err(err) = lib.apply_audio(preview) {
+                if let Err(err) = library.apply_audio(preview) {
                     events.send(Event::Error(err.to_string()));
                 }
                 continue;
@@ -237,9 +248,9 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             }) => {
                 let mut next = session.settings.clone();
                 next.audio = settings;
-                let applied = lib.apply_audio(next.audio.clone()).and_then(|_| {
-                    lib.save_settings(&next).map_err(|err| {
-                        match lib.apply_audio(session.settings.audio.clone()) {
+                let applied = library.apply_audio(next.audio.clone()).and_then(|_| {
+                    library.save_settings(&next).map_err(|err| {
+                        match library.apply_audio(session.settings.audio.clone()) {
                             Ok(()) => err,
                             Err(rollback) => {
                                 Error::msg(format!("{err}；恢复播放设置失败：{rollback}"))
@@ -253,16 +264,16 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
                 } else {
                     session.settings = next;
                 }
-                session.library.player_snapshot()
+                library.player_snapshot()
             }
             Some(Cmd::Settings(mut settings)) => {
                 settings.auto_enrich &= !readonly;
                 settings.volume = session.settings.volume;
                 settings.audio = session.settings.audio.clone();
-                if let Err(err) = lib.save_settings(&settings) {
+                if let Err(err) = library.save_settings(&settings) {
                     events.send(Event::Error(err.to_string()));
                 } else {
-                    if let Err(err) = lib.set_repeat(settings.repeat) {
+                    if let Err(err) = library.set_repeat(settings.repeat) {
                         events.send(Event::Error(err.to_string()));
                     }
                     session.settings = settings;
@@ -306,7 +317,7 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             Instant::now(),
             checkpoint,
         ) {
-            if let Err(err) = session.library.save_playback(track_id, position_ms) {
+            if let Err(err) = library.save_playback(track_id, position_ms) {
                 events.send(Event::Error(err.to_string()));
             }
         }
@@ -325,7 +336,7 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             if let Some(id) = id {
                 let _ = media.send(session.now);
                 if session.settings.auto_enrich && playing {
-                    match session.library.track(id) {
+                    match library.track(id) {
                         Ok(Some(track)) => {
                             let _ = lookups.send(Lookup {
                                 track,
@@ -339,18 +350,17 @@ fn run(commands: Receiver<Cmd>, events: &Events, dir: PathBuf, readonly: bool) -
             }
         }
     }
-    let session = shared.lock().unwrap();
-    let saved = session
-        .library
+    let mut closing = links.writing.lock().unwrap();
+    *closing = true;
+    let saved = library
         .player_snapshot()
         .and_then(|snapshot| match snapshot.track_id {
-            Some(id) => session.library.save_playback(id, snapshot.position_ms),
+            Some(id) => library.save_playback(id, snapshot.position_ms),
             None => Ok(()),
         });
     if let Err(err) = saved {
         eprintln!("[播放] 退出时保存进度失败：{err}");
     }
-    drop(session);
     let _ = jobs.send(Job::Quit);
     Ok(())
 }
@@ -418,21 +428,16 @@ fn lookup_thread(
     });
 }
 
-fn media_thread(shared: Arc<Mutex<Session>>, events: Events) -> Sender<Current> {
+fn media_thread(library: Library, shared: Arc<Mutex<Session>>, events: Events) -> Sender<Current> {
     let (tx, rx) = mpsc::channel::<Current>();
     thread::spawn(move || {
         for request in rx {
             let Some(id) = request.id else { continue };
-            let (cover, lyrics) = {
-                let session = shared.lock().unwrap();
-                if request != session.now {
-                    continue;
-                }
-                (
-                    session.library.cover_bytes(id),
-                    session.library.lyrics_for(id),
-                )
-            };
+            if request != shared.lock().unwrap().now {
+                continue;
+            }
+            let cover = library.cover_bytes(id);
+            let lyrics = library.lyrics_for(id);
             let image = cover.ok().flatten().as_deref().and_then(thumbnail);
             let session = shared.lock().unwrap();
             if request == session.now {

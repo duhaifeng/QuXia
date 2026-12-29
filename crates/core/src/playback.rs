@@ -41,6 +41,7 @@ pub(crate) enum Command {
     Snapshot(Sender<PlayerSnapshot>),
 }
 
+#[derive(Clone)]
 pub struct Player {
     tx: Sender<Command>,
 }

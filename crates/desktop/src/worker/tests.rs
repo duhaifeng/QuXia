@@ -213,6 +213,103 @@ fn partly_failed_delete_refreshes_the_catalog_right_away() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn library_with_song(name: &str) -> (PathBuf, Library, Track) {
+    let dir = std::env::temp_dir().join(format!("quxia-worker-{name}-{}", std::process::id()));
+    let music = dir.join("music");
+    fs::create_dir_all(&music).unwrap();
+    fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../core/tests/fixtures/seek-30s.mp3"
+        ),
+        music.join("song.mp3"),
+    )
+    .unwrap();
+    let lib = Library::open(dir.join("data")).unwrap();
+    lib.add_root(music.to_str().unwrap()).unwrap();
+    let track = lib.query_tracks(&TrackQuery::default()).unwrap().remove(0);
+    (dir, lib, track)
+}
+
+fn links_for(now: Current) -> (Links, Receiver<Event>) {
+    let (tx, rx) = mpsc::channel();
+    let (media, _) = mpsc::channel();
+    let links = Links {
+        shared: Arc::new(Mutex::new(Session {
+            now,
+            settings: Settings::default(),
+        })),
+        events: Events(tx, egui::Context::default()),
+        media,
+        writing: Arc::default(),
+    };
+    (links, rx)
+}
+
+#[test]
+fn library_work_does_not_wait_for_the_playback_lock() {
+    let (dir, lib, track) = library_with_song("unlocked");
+    let (links, rx) = links_for(Current::default());
+    let package = dir.join("meta.zip");
+    let peer = lib.share().unwrap();
+    let id = track.id;
+    let held = links.shared.lock().unwrap();
+    let worker = {
+        let links = links.clone();
+        thread::spawn(move || {
+            for cmd in [
+                Cmd::Like(vec![id], true),
+                Cmd::Export(package.clone()),
+                Cmd::Import(package),
+            ] {
+                index::handle(Job::Command(cmd), &peer, &links).unwrap();
+            }
+        })
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Metadata(_))
+        ));
+    }
+    drop(held);
+    worker.join().unwrap();
+    assert_eq!(lib.track(id).unwrap().unwrap().stars, 5);
+    drop(lib);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deleting_the_paused_song_from_the_index_clears_playback() {
+    let (dir, lib, track) = library_with_song("paused");
+    lib.save_playback(track.id, 0).unwrap();
+    assert_eq!(lib.restore_playback().unwrap().track_id, Some(track.id));
+    let mut now = Current::default();
+    now.select(Some(track.id));
+    let (links, rx) = links_for(now);
+    let peer = lib.share().unwrap();
+    let id = track.id;
+    assert!(index::handle(Job::Command(Cmd::Delete(vec![track])), &peer, &links).unwrap());
+    assert!(matches!(rx.try_recv(), Ok(Event::Player(s)) if s.track_id.is_none()));
+    assert_eq!(links.shared.lock().unwrap().now.id, None);
+    assert_eq!(lib.player_snapshot().unwrap().track_id, None);
+    assert!(lib.track(id).unwrap().is_none());
+    drop((lib, peer));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn closing_stops_new_file_writes() {
+    let (dir, lib, track) = library_with_song("closing");
+    let (links, _rx) = links_for(Current::default());
+    *links.writing.lock().unwrap() = true;
+    let path = PathBuf::from(&track.path);
+    assert!(!index::handle(Job::Command(Cmd::Delete(vec![track])), &lib, &links).unwrap());
+    assert!(path.exists());
+    drop(lib);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn cover_is_downscaled_and_bad_bytes_are_ignored() {
     let mut bytes = std::io::Cursor::new(Vec::new());

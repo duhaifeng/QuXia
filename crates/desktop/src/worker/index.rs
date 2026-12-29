@@ -1,36 +1,27 @@
 use super::*;
-use db::Database;
 use std::path::Path;
 
-// 写文件、重扫和提交补全串行执行；扫描和读取整库只使用索引线程自己的连接。
+// 写文件、重扫和提交补全串行执行，使用索引线程自己的 Library，不占用播放控制。
 pub(super) fn start(
     inbox: Receiver<Job>,
-    shared: Arc<Mutex<Session>>,
-    events: Events,
-    media: Sender<Current>,
+    lib: Library,
+    links: Links,
     watch: Option<Sender<Vec<String>>>,
 ) {
     thread::spawn(move || {
-        let path = shared
-            .lock()
-            .unwrap()
-            .library
-            .data_dir()
-            .join("library.sqlite");
-        let db = match Database::open(&path) {
-            Ok(db) => db,
-            Err(err) => {
-                events.send(Event::Error(err.to_string()));
-                return;
-            }
-        };
+        let Links {
+            shared,
+            events,
+            media,
+            ..
+        } = &links;
         let mut watched = Vec::new();
         for job in std::iter::once(Job::Command(Cmd::Reload)).chain(inbox) {
             if matches!(job, Job::Quit) {
                 break;
             }
             let refresh_media = matches!(job, Job::Command(Cmd::Rescan | Cmd::AddRoot(_)));
-            match handle(job, &db, &shared, &events, &media) {
+            match handle(job, &lib, &links) {
                 Ok(false) => continue,
                 Ok(true) => {}
                 Err(err) => {
@@ -38,7 +29,7 @@ pub(super) fn start(
                     continue;
                 }
             }
-            match catalog(&db) {
+            match catalog(&lib) {
                 Ok(catalog) => {
                     if let Some(watch) = &watch {
                         let paths: Vec<_> =
@@ -59,11 +50,11 @@ pub(super) fn start(
     });
 }
 
-fn catalog(db: &Database) -> Result<Catalog> {
-    let playlists = db.playlists()?;
+fn catalog(lib: &Library) -> Result<Catalog> {
+    let playlists = lib.playlists()?;
     let mut members = std::collections::HashMap::new();
     for list in &playlists {
-        let tracks = db.query_tracks(&TrackQuery {
+        let tracks = lib.query_tracks(&TrackQuery {
             view: "playlist".into(),
             playlist_id: Some(list.id),
             ..Default::default()
@@ -71,8 +62,8 @@ fn catalog(db: &Database) -> Result<Catalog> {
         members.insert(list.id, tracks.into_iter().map(|track| track.id).collect());
     }
     Ok(Catalog {
-        tracks: db.query_tracks(&TrackQuery::default())?,
-        folders: db.folder_tree()?,
+        tracks: lib.query_tracks(&TrackQuery::default())?,
+        folders: lib.folder_tree()?,
         playlists,
         members,
     })
@@ -84,13 +75,35 @@ fn checked(lib: &Library, expected: &Track) -> Result<Track> {
         .ok_or_else(|| Error::msg("文件、路径或分轨已变化，请重新扫描后重试"))
 }
 
-fn handle(
-    job: Job,
-    db: &Database,
-    shared: &Mutex<Session>,
-    events: &Events,
-    media: &Sender<Current>,
-) -> Result<bool> {
+pub(super) fn handle(job: Job, lib: &Library, links: &Links) -> Result<bool> {
+    let Links {
+        shared,
+        events,
+        media,
+        writing,
+    } = links;
+    let writes = !matches!(
+        job,
+        Job::Quit
+            | Job::Command(
+                Cmd::Reload
+                    | Cmd::AddRoot(_)
+                    | Cmd::Rescan
+                    | Cmd::CreatePlaylist(_)
+                    | Cmd::AddTo(..)
+                    | Cmd::RemoveFrom(..)
+                    | Cmd::Export(_)
+            )
+    );
+    let _writing = if writes {
+        let closing = writing.lock().unwrap();
+        if *closing {
+            return Ok(false);
+        }
+        Some(closing)
+    } else {
+        None
+    };
     match job {
         Job::Command(Cmd::Reload) => {}
         Job::Command(cmd @ (Cmd::AddRoot(_) | Cmd::Rescan)) => {
@@ -98,30 +111,27 @@ fn handle(
                 if !Path::new(&path).is_dir() {
                     return Err(Error::msg("音乐文件夹不存在"));
                 }
-                vec![db.add_root(&path)?]
+                vec![lib.register_root(&path)?]
             } else {
-                db.roots()?
+                lib.roots()?
             };
             let mut count = 0;
             for root in roots {
-                let path = Path::new(&root.path);
-                if !path.is_dir() {
+                if !Path::new(&root.path).is_dir() {
                     events.send(Event::Error(format!("无法访问音乐文件夹：{}", root.path)));
                     continue;
                 }
-                let tracks = scan::scan_root(path)?;
-                db.replace_root_tracks(root.id, &tracks)?;
-                count += tracks.len();
+                count += lib.rescan_root(root.id)?;
             }
             events.send(Event::Info(format!("扫描完成，共 {count} 首")));
         }
         Job::Command(Cmd::CreatePlaylist(name)) => {
-            db.create_playlist(name.trim())?;
+            lib.create_playlist(name.trim())?;
         }
-        Job::Command(Cmd::AddTo(id, tracks)) => db.add_to_playlist(id, &tracks)?,
-        Job::Command(Cmd::RemoveFrom(id, tracks)) => db.remove_from_playlist(id, &tracks)?,
+        Job::Command(Cmd::AddTo(id, tracks)) => lib.add_to_playlist(id, &tracks)?,
+        Job::Command(Cmd::RemoveFrom(id, tracks)) => lib.remove_from_playlist(id, &tracks)?,
         Job::Command(Cmd::Export(path)) => {
-            match shared.lock().unwrap().library.export_metadata(&path) {
+            match lib.export_metadata(&path) {
                 Ok(report) => {
                     events.send(Event::Metadata(format!("已导出 {} 首", report.tracks)));
                 }
@@ -134,7 +144,7 @@ fn handle(
             return Ok(false);
         }
         Job::Command(Cmd::Import(path)) => {
-            let report = match shared.lock().unwrap().library.import_metadata(&path) {
+            let report = match lib.import_metadata(&path) {
                 Ok(report) => report,
                 Err(err) => {
                     let text = err.to_string();
@@ -155,16 +165,12 @@ fn handle(
             return Ok(report.filled > 0 || report.failed > 0);
         }
         Job::Command(Cmd::Like(ids, liked)) => {
-            let failed = {
-                let session = shared.lock().unwrap();
-                let mut failed = Vec::new();
-                for id in &ids {
-                    if let Err(err) = session.library.set_liked(*id, liked) {
-                        failed.push(err.to_string());
-                    }
+            let mut failed = Vec::new();
+            for id in &ids {
+                if let Err(err) = lib.set_liked(*id, liked) {
+                    failed.push(err.to_string());
                 }
-                failed
-            };
+            }
             if let Some(msg) = failed.first() {
                 let text = if failed.len() == 1 {
                     format!("没能更新喜欢：{msg}")
@@ -175,8 +181,6 @@ fn handle(
             }
         }
         job => {
-            let mut session = shared.lock().unwrap();
-            let lib = &session.library;
             let id = match job {
                 Job::Command(Cmd::Edit(track, edit)) => {
                     checked(lib, &track)?;
@@ -204,6 +208,8 @@ fn handle(
                         events.send(Event::Error(err.to_string()));
                     }
                     // 暂停时控制线程不会轮询；删除暂停曲目要主动清空播放条。
+                    // 控制线程也在这把锁内发布播放状态，这里再取快照，避免盖掉刚切的歌。
+                    let mut session = shared.lock().unwrap();
                     if session.now.id.is_some_and(|id| ids.contains(&id)) {
                         let snapshot = lib.player_snapshot()?;
                         if snapshot.track_id.is_none() {
@@ -214,7 +220,7 @@ fn handle(
                     return Ok(true);
                 }
                 Job::Found(request, found) => {
-                    if !request.valid(&session) {
+                    if !request.valid(&shared.lock().unwrap()) {
                         return Ok(false);
                     }
                     let found = match found {
@@ -243,6 +249,7 @@ fn handle(
                 }
                 _ => unreachable!("播放指令由控制线程处理"),
             };
+            let mut session = shared.lock().unwrap();
             if session.now.id == Some(id) {
                 session.now.select(Some(id));
                 let _ = media.send(session.now);

@@ -34,6 +34,15 @@ impl Library {
         })
     }
 
+    // 另开一条数据库连接，共用同一个播放器，供后台线程独立使用。
+    pub fn share(&self) -> Result<Self> {
+        Ok(Self {
+            db: Database::open(&self.data_dir.join("library.sqlite"))?,
+            data_dir: self.data_dir.clone(),
+            player: self.player.clone(),
+        })
+    }
+
     pub fn default_data_dir() -> PathBuf {
         if cfg!(target_os = "macos") {
             dirs_fallback("Library/Application Support/QuXia")
@@ -42,8 +51,13 @@ impl Library {
         }
     }
 
+    // 只登记目录，扫描由调用方接着用 rescan_root 完成。
+    pub fn register_root(&self, path: &str) -> Result<LibraryRoot> {
+        self.db.add_root(path)
+    }
+
     pub fn add_root(&self, path: &str) -> Result<LibraryRoot> {
-        let root = self.db.add_root(path)?;
+        let root = self.register_root(path)?;
         self.rescan_root(root.id)?;
         Ok(root)
     }
