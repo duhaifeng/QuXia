@@ -144,6 +144,8 @@ struct AudioState {
     volume: f32,
     repeat: Repeat,
     history: Vec<usize>,
+    // 随机播放这一轮还没放的曲目，从末尾取。
+    upcoming: Vec<usize>,
     rng: u64,
     started_at_ms: u64,
 }
@@ -164,6 +166,7 @@ impl AudioState {
             volume: 0.85,
             repeat: Repeat::Off,
             history: Vec::new(),
+            upcoming: Vec::new(),
             rng: std::collections::hash_map::RandomState::new()
                 .build_hasher()
                 .finish()
@@ -178,6 +181,7 @@ impl AudioState {
                 self.queue = tracks;
                 self.info = None;
                 self.history.clear();
+                self.upcoming.clear();
                 self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
                 self.sink = None;
                 self.start_current(0, false);
@@ -190,6 +194,7 @@ impl AudioState {
                 self.queue = tracks;
                 self.info = None;
                 self.history.clear();
+                self.upcoming.clear();
                 self.index = self.queue.len().checked_sub(1).map(|last| index.min(last));
                 self.sink = None;
                 self.start_current(offset_ms, true);
@@ -209,6 +214,7 @@ impl AudioState {
                 });
                 self.queue.retain(|t| !ids.contains(&t.id));
                 self.history.clear();
+                self.upcoming.clear();
                 if let Some((index, removed)) = current {
                     self.index = Some(index);
                     if removed {
@@ -249,7 +255,13 @@ impl AudioState {
             }
             Command::Next => self.skip(1),
             Command::Prev => self.skip(-1),
-            Command::Repeat(repeat) => self.repeat = repeat,
+            Command::Repeat(repeat) => {
+                // 保存任何设置都会重发播放顺序，没变时不能打乱这一轮。
+                if self.repeat != repeat {
+                    self.upcoming.clear();
+                }
+                self.repeat = repeat;
+            }
             Command::Seek(position_ms) => {
                 let paused = self.sink.as_ref().is_some_and(Sink::is_paused);
                 self.start_current(position_ms, paused);
@@ -330,8 +342,11 @@ impl AudioState {
         }
         if self.repeat == Repeat::Shuffle {
             if delta < 0 {
-                let previous = self.history.pop().filter(|previous| *previous < len);
-                self.index = Some(previous.unwrap_or(index));
+                if let Some(previous) = self.history.pop().filter(|previous| *previous < len) {
+                    // 再按下一首时回到刚离开的这首。
+                    self.upcoming.push(index);
+                    self.index = Some(previous);
+                }
                 self.start_current(0, false);
                 return;
             }
@@ -341,7 +356,7 @@ impl AudioState {
                     self.history.remove(0);
                 }
             }
-            self.index = Some(self.other_index(index, len));
+            self.index = Some(self.next_shuffled(index, len));
             self.start_current(0, false);
             return;
         }
@@ -364,17 +379,18 @@ impl AudioState {
         self.start_current(0, false);
     }
 
-    fn other_index(&mut self, current: usize, len: usize) -> usize {
-        if len <= 1 {
-            return 0;
+    // 每一轮把其余曲目洗牌后依次放完，再洗下一轮，一轮内不重复。
+    fn next_shuffled(&mut self, current: usize, len: usize) -> usize {
+        if self.upcoming.is_empty() {
+            self.upcoming.extend((0..len).filter(|&i| i != current));
+            for last in (1..self.upcoming.len()).rev() {
+                self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                // 这种发生器的低位周期很短，只用高位。
+                let pick = (self.rng >> 33) as usize % (last + 1);
+                self.upcoming.swap(last, pick);
+            }
         }
-        self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
-        let pick = (self.rng as usize) % (len - 1);
-        if pick >= current {
-            pick + 1
-        } else {
-            pick
-        }
+        self.upcoming.pop().unwrap_or(current)
     }
 
     fn start_current(&mut self, offset_ms: u64, paused: bool) {
@@ -972,8 +988,44 @@ mod tests {
         state.queue.truncate(1);
         state.index = Some(0);
         state.history.clear();
+        state.upcoming.clear();
         state.handle(Command::Next);
         assert_eq!(state.index, Some(0));
+    }
+
+    #[test]
+    fn shuffle_plays_every_other_song_once_before_repeating() {
+        let mut state = queued();
+        state.handle(Command::Repeat(Repeat::Shuffle));
+        let mut orders = HashSet::new();
+        for _ in 0..30 {
+            let start = state.index.unwrap();
+            let round: Vec<_> = (0..3)
+                .map(|_| {
+                    state.handle(Command::Next);
+                    state.index.unwrap()
+                })
+                .collect();
+            let mut all = round.clone();
+            all.push(start);
+            all.sort_unstable();
+            assert_eq!(all, [0, 1, 2, 3], "从 {start} 开始的一轮是 {round:?}");
+            orders.insert((start, round));
+        }
+        assert!(orders.len() > 4, "每一轮的顺序都一样");
+    }
+
+    #[test]
+    fn shuffle_returns_to_the_song_left_by_previous() {
+        let mut state = queued();
+        state.handle(Command::Repeat(Repeat::Shuffle));
+        for _ in 0..10 {
+            state.handle(Command::Next);
+            let left = state.index;
+            state.handle(Command::Prev);
+            state.handle(Command::Next);
+            assert_eq!(state.index, left);
+        }
     }
 
     #[test]

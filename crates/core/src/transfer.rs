@@ -1,4 +1,5 @@
 use crate::error::{Error, Result};
+use crate::tags::temp_beside;
 use crate::types::Track;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -69,9 +70,11 @@ struct ManifestTrack {
 }
 
 pub(crate) fn write_package(path: &Path, records: &[Record]) -> Result<()> {
-    let result = write_package_file(path, records);
+    // 写完整个包再替换，失败时用户原来的包还在。临时文件名由 crates/core/src/tags.rs 生成。
+    let tmp = temp_beside(path)?;
+    let result = write_package_file(&tmp, records).and_then(|_| Ok(fs::rename(&tmp, path)?));
     if result.is_err() {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&tmp);
     }
     result
 }
@@ -134,7 +137,7 @@ fn write_package_file(path: &Path, records: &[Record]) -> Result<()> {
             zip.write_all(bytes)?;
         }
     }
-    zip.finish().map_err(package_error)?;
+    zip.finish().map_err(package_error)?.sync_all()?;
     Ok(())
 }
 
@@ -145,7 +148,7 @@ pub(crate) fn read_package(path: &Path) -> Result<Vec<Record>> {
         let mut file = archive
             .by_name("manifest.json")
             .map_err(|_| Error::msg("无法读取元数据包"))?;
-        let text = read_entry(&mut file)?;
+        let text = read_entry(&mut file)?.ok_or_else(|| Error::msg("无法读取元数据包"))?;
         let text = String::from_utf8(text).map_err(|_| Error::msg("无法读取元数据包"))?;
         serde_json::from_str::<Manifest>(&text).map_err(|_| Error::msg("无法读取元数据包"))?
     };
@@ -155,11 +158,11 @@ pub(crate) fn read_package(path: &Path) -> Result<Vec<Record>> {
     let mut records = Vec::with_capacity(manifest.tracks.len());
     for track in manifest.tracks {
         let lyrics = match track.lyrics {
-            Some(name) => Some(read_named(&mut archive, &name)?),
+            Some(name) => read_named(&mut archive, &name)?,
             None => None,
         };
         let cover = match track.cover {
-            Some(name) => Some(read_named(&mut archive, &name)?),
+            Some(name) => read_named(&mut archive, &name)?,
             None => None,
         };
         records.push(Record {
@@ -235,7 +238,7 @@ fn cover_name(index: usize, bytes: &[u8]) -> String {
     format!("covers/{index}.{ext}")
 }
 
-fn read_named(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
+fn read_named(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Option<Vec<u8>>> {
     if !safe_entry(name) {
         return Err(Error::msg("无法读取元数据包中的文件"));
     }
@@ -245,16 +248,11 @@ fn read_named(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Vec<u8>
     read_entry(&mut file)
 }
 
-fn read_entry(file: &mut zip::read::ZipFile<'_, File>) -> Result<Vec<u8>> {
-    if file.size() > MAX_ENTRY_BYTES {
-        return Err(Error::msg("无法读取元数据包中的文件"));
-    }
+// 超过上限时返回 None，由调用方决定跳过这一项还是放弃整个包。
+fn read_entry(file: &mut zip::read::ZipFile<'_, File>) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ENTRY_BYTES {
-        return Err(Error::msg("无法读取元数据包中的文件"));
-    }
-    Ok(bytes)
+    file.take(MAX_ENTRY_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_ENTRY_BYTES).then_some(bytes))
 }
 
 fn safe_entry(name: &str) -> bool {

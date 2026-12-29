@@ -423,16 +423,29 @@ impl Library {
     }
 
     pub fn delete_tracks(&self, ids: &[i64], delete_files: bool) -> Result<()> {
-        if delete_files {
-            for id in ids {
-                if let Some(track) = self.db.track(*id)? {
-                    files::delete_track_file(&track)?;
-                }
+        // 某一首删不掉时继续处理其余的，索引和队列只去掉确实删掉的。
+        let mut removed = Vec::with_capacity(ids.len());
+        let mut failed = Vec::new();
+        for &id in ids {
+            let deleted = match self.db.track(id) {
+                // 文件删除在 crates/core/src/files.rs。
+                Ok(Some(track)) if delete_files => files::delete_track_file(&track)
+                    .map_err(|err| format!("{}：{err}", track.file_name)),
+                Ok(_) => Ok(()),
+                Err(err) => Err(err.to_string()),
+            };
+            match deleted {
+                Ok(()) => removed.push(id),
+                Err(err) => failed.push(err),
             }
         }
-        self.db.delete_tracks(ids)?;
+        self.db.delete_tracks(&removed)?;
         self.player
-            .send(Command::Remove(ids.iter().copied().collect()))
+            .send(Command::Remove(removed.into_iter().collect()))?;
+        match failed.first() {
+            Some(err) => Err(Error::msg(format!("{} 首没能删除：{err}", failed.len()))),
+            None => Ok(()),
+        }
     }
 
     pub fn settings(&self) -> Result<Settings> {

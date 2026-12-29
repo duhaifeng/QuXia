@@ -534,3 +534,80 @@ fn liking_writes_five_stars_and_cue_likes_survive_rescan() {
     assert_eq!(read_tags(&plain).unwrap().stars, 0);
     assert_eq!(library.track(plain_id).unwrap().unwrap().stars, 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_delete_only_keeps_the_song_that_is_still_on_disk() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let music = dir.path().join("music");
+    let locked = music.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    write_wav(&music.join("free.wav"));
+    write_wav(&locked.join("stuck.wav"));
+    let lib = Library::open(dir.path().join("data")).unwrap();
+    lib.add_root(music.to_str().unwrap()).unwrap();
+    let tracks = lib.query_tracks(&TrackQuery::default()).unwrap();
+    let id_of = |name: &str| tracks.iter().find(|t| t.file_name == name).unwrap().id;
+    let (free, stuck) = (id_of("free.wav"), id_of("stuck.wav"));
+    lib.play_tracks(&[free, stuck], Some(stuck)).unwrap();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // root 运行测试时目录仍然可写。
+    let blocked = fs::write(locked.join("probe"), b"").is_err();
+    let result = lib.delete_tracks(&[stuck, free], true);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if !blocked {
+        return;
+    }
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("1 首") && err.contains("stuck.wav"), "{err}");
+    assert!(!music.join("free.wav").exists() && locked.join("stuck.wav").exists());
+    assert!(lib.track(free).unwrap().is_none());
+    assert!(lib.track(stuck).unwrap().is_some());
+    assert_eq!(lib.player_snapshot().unwrap().queue, [stuck]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn song_and_lyrics_move_to_another_filesystem() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempdir().unwrap();
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    if fs::metadata(dir.path()).unwrap().dev() == fs::metadata(other.path()).unwrap().dev() {
+        eprintln!("临时目录和 /dev/shm 在同一文件系统，跳过跨盘移动测试");
+        return;
+    }
+    let music = dir.path().join("music");
+    fs::create_dir(&music).unwrap();
+    let song = music.join("song.wav");
+    write_wav(&song);
+    fs::write(music.join("song.lrc"), "words").unwrap();
+    let lib = Library::open(dir.path().join("data")).unwrap();
+    lib.add_root(music.to_str().unwrap()).unwrap();
+    let id = lib.query_tracks(&TrackQuery::default()).unwrap()[0].id;
+    // 先改一次标签，留下记录文件身份的旁路文件。
+    lib.set_liked(id, true).unwrap();
+    let (bytes, modified) = (
+        fs::read(&song).unwrap(),
+        fs::metadata(&song).unwrap().modified().unwrap(),
+    );
+
+    let moved = lib.move_track(id, other.path().to_str().unwrap()).unwrap();
+    let dest = other.path().join("song.wav");
+    assert_eq!(Path::new(&moved.path), dest);
+    assert_eq!(fs::read(&dest).unwrap(), bytes);
+    assert_eq!(fs::metadata(&dest).unwrap().modified().unwrap(), modified);
+    assert_eq!(
+        fs::read_to_string(other.path().join("song.lrc")).unwrap(),
+        "words"
+    );
+    assert_eq!(fs::read_dir(&music).unwrap().count(), 0, "原目录有残留");
+    assert_eq!(
+        fs::read_dir(other.path()).unwrap().count(),
+        2,
+        "目标目录有残留"
+    );
+}

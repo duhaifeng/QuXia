@@ -1,7 +1,8 @@
 use crate::error::{Error, Result};
-use crate::tags::{read_tags, write_tags};
+use crate::tags::{read_tags, temp_beside, write_tags};
 use crate::types::{FileVersion, TagEdit, Track};
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 impl FileVersion {
@@ -118,8 +119,9 @@ fn move_identity(from: &Path, to: &Path) {
     let (Some(src), Some(dest)) = (identity_path(from), identity_path(to)) else {
         return;
     };
-    if src.is_file() && !dest.exists() {
-        let _ = fs::rename(src, dest);
+    // 跨盘后文件换了 inode，旧记录不再有效，删掉即可。
+    if src.is_file() && !dest.exists() && fs::rename(&src, dest).is_err() {
+        let _ = fs::remove_file(src);
     }
 }
 
@@ -170,10 +172,43 @@ pub fn move_track(track: &Track, dest_dir: &Path) -> Result<PathBuf> {
     if dest.exists() {
         return Err(Error::msg("目标位置已有同名文件"));
     }
-    fs::rename(&src, &dest)?;
+    relocate(&src, &dest)?;
     rename_sidecar(&src, &dest);
     move_identity(&src, &dest);
     Ok(dest)
+}
+
+// 同盘直接改名。跨盘先在目标目录写完临时文件再改名，最后才删原文件，中途失败时原文件不动。
+fn relocate(src: &Path, dest: &Path) -> Result<()> {
+    match fs::rename(src, dest) {
+        Err(err) if err.kind() == ErrorKind::CrossesDevices => {}
+        renamed => return Ok(renamed?),
+    }
+    // 临时文件名由 crates/core/src/tags.rs 生成，扫描不会把它当成音频。
+    let tmp = temp_beside(dest)?;
+    let copied = (|| -> Result<()> {
+        let mut input = fs::File::open(src)?;
+        let meta = input.metadata()?;
+        let mut output = fs::File::create_new(&tmp)?;
+        if io::copy(&mut input, &mut output)? != meta.len() {
+            return Err(Error::msg("复制不完整，原文件未移动"));
+        }
+        // FAT、exFAT 等不支持 Unix 权限，保留不了也不影响移动。
+        let _ = output.set_permissions(meta.permissions());
+        let _ = meta.modified().and_then(|time| output.set_modified(time));
+        output.sync_all()?;
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if let Err(err) = copied {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::remove_file(src) {
+        let _ = fs::remove_file(dest);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 pub fn delete_track_file(track: &Track) -> Result<()> {
@@ -243,7 +278,7 @@ fn rename_sidecar(old_audio: &Path, new_audio: &Path) {
     let new_sides = crate::lyrics::sidecar_candidates(new_audio);
     for (from, to) in old_sides.into_iter().zip(new_sides) {
         if from.is_file() && !to.exists() {
-            let _ = fs::rename(from, to);
+            let _ = relocate(&from, &to);
         }
     }
 }

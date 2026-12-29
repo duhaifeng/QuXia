@@ -390,6 +390,63 @@ fn rejects_unknown_package_version_and_paths_that_leave_the_archive() {
     assert_eq!(fs::read(dir.path().join("secret.lrc")).unwrap(), b"outside");
 }
 
+#[cfg(unix)]
+#[test]
+fn export_replaces_or_keeps_the_previous_package_but_never_loses_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let lib = open_library(dir.path());
+    let backup = dir.path().join("backup");
+    fs::create_dir(&backup).unwrap();
+    let package = backup.join("meta.zip");
+    fs::write(&package, b"previous").unwrap();
+    fs::set_permissions(&package, fs::Permissions::from_mode(0o444)).unwrap();
+
+    lib.export_metadata(&package).unwrap();
+    assert_eq!(lib.import_metadata(&package).unwrap().failed, 0);
+    assert_eq!(fs::read_dir(&backup).unwrap().count(), 1, "留下了临时文件");
+
+    let complete = fs::read(&package).unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o555)).unwrap();
+    // root 运行测试时目录仍然可写。
+    let blocked = fs::write(backup.join("probe"), b"").is_err();
+    let result = lib.export_metadata(&package);
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).unwrap();
+    if blocked {
+        assert!(result.is_err());
+        assert_eq!(fs::read(&package).unwrap(), complete);
+    }
+}
+
+#[test]
+fn oversized_cover_is_skipped_without_rejecting_the_package() {
+    let dir = tempdir().unwrap();
+    let source_dir = dir.path().join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    write_wav(&source_dir.join("Singer - Song.wav"), 800);
+    fs::write(source_dir.join("Singer - Song.lrc"), "[00:00.00]晚上\n").unwrap();
+    fs::write(
+        source_dir.join("cover.jpg"),
+        vec![0xFF; 20 * 1024 * 1024 + 1],
+    )
+    .unwrap();
+    let source_lib = open_library(&dir.path().join("source-data"));
+    source_lib.add_root(source_dir.to_str().unwrap()).unwrap();
+    let package = dir.path().join("meta.zip");
+    source_lib.export_metadata(&package).unwrap();
+
+    let dest_dir = dir.path().join("dest");
+    fs::create_dir_all(&dest_dir).unwrap();
+    write_wav(&dest_dir.join("Singer - Song.wav"), 800);
+    let dest_lib = open_library(&dir.path().join("dest-data"));
+    dest_lib.add_root(dest_dir.to_str().unwrap()).unwrap();
+    let report = dest_lib.import_metadata(&package).unwrap();
+    assert_eq!((report.filled, report.failed), (1, 0));
+    let track = only_track(&dest_lib);
+    assert_eq!(dest_lib.lyrics_for(track.id).unwrap().lines[0].text, "晚上");
+    assert!(dest_lib.cover_bytes(track.id).unwrap().is_none());
+}
+
 fn write_manifest_zip(path: &Path, manifest: &str, files: &[(&str, &[u8])]) {
     let file = fs::File::create(path).unwrap();
     let mut zip = ZipWriter::new(file);

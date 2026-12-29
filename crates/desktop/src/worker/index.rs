@@ -199,7 +199,10 @@ fn handle(
                         }
                         ids.push(track.id);
                     }
-                    lib.delete_tracks(&ids, true)?;
+                    // crates/core/src/library.rs：部分失败时其余文件已经删掉，仍要刷新列表和播放条。
+                    if let Err(err) = lib.delete_tracks(&ids, true) {
+                        events.send(Event::Error(err.to_string()));
+                    }
                     // 暂停时控制线程不会轮询；删除暂停曲目要主动清空播放条。
                     if session.now.id.is_some_and(|id| ids.contains(&id)) {
                         let snapshot = lib.player_snapshot()?;

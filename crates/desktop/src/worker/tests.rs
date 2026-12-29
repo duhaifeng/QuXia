@@ -173,6 +173,46 @@ fn stale_selection_prevents_deleting_the_whole_batch() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn partly_failed_delete_refreshes_the_catalog_right_away() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("quxia-worker-partial-{}", std::process::id()));
+    let music = dir.join("music");
+    let locked = music.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(music.join("free.wav"), b"fixture").unwrap();
+    fs::write(locked.join("stuck.wav"), b"fixture").unwrap();
+    let (tx, rx, worker) = start(egui::Context::default(), dir.clone(), false);
+    tx.send(Cmd::AddRoot(music.to_string_lossy().into_owned()))
+        .unwrap();
+    let mut tracks = loop {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Event::Catalog(catalog) if !catalog.tracks.is_empty() => break catalog.tracks,
+            Event::Error(err) => panic!("{err}"),
+            _ => {}
+        }
+    };
+    tracks.sort_by_key(|track| track.file_name == "stuck.wav");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // root 运行测试时目录仍然可写。
+    let blocked = fs::write(locked.join("probe"), b"").is_err();
+    tx.send(Cmd::Delete(tracks)).unwrap();
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if blocked {
+        assert!(matches!(first, Event::Error(msg) if msg.contains("stuck.wav")));
+        // 目录监视触发的重扫会先发「扫描完成」，这里要的是删除本身带来的刷新。
+        assert!(matches!(second, Event::Catalog(catalog)
+            if catalog.tracks.len() == 1 && catalog.tracks[0].file_name == "stuck.wav"));
+    }
+    drop(tx);
+    worker.join().unwrap();
+    while rx.recv_timeout(Duration::from_secs(5)).is_ok() {}
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn cover_is_downscaled_and_bad_bytes_are_ignored() {
     let mut bytes = std::io::Cursor::new(Vec::new());

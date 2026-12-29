@@ -779,7 +779,7 @@ fn replace_file(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) ->
     Ok(())
 }
 
-fn temp_beside(path: &Path) -> Result<PathBuf> {
+pub(crate) fn temp_beside(path: &Path) -> Result<PathBuf> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
